@@ -39,7 +39,7 @@ pub struct Core {
     paths: Paths, with_audio: bool, cfg: Config, h: Handle, mixer: Arc<Mutex<Mixer>>, io: Option<audio::Io>, streamer: Streamer,
     heads: HashMap<u32, Arc<[i16]>>, live: Arc<Live>, voice: u32, muted: bool, capture: Option<Target>,
     devices: audio::Devices, message: String, jobs: u32, installing: bool, calibrating: bool, recording: bool, last_rec: Option<Vec<f32>>,
-    tx: mpsc::Sender<Msg>, on_view: Box<dyn Fn(View) + Send>, dirty: bool, unsaved: Option<Instant>, retry: Instant, calib_since: Instant,
+    tx: mpsc::Sender<Msg>, on_view: Box<dyn Fn(View) + Send>, dirty: bool, unsaved: Option<Instant>, retry: Instant, calib_since: Instant, resend: bool,
 }
 
 /// Startet den Kern. `on_view` wird bei jeder Änderung mit dem neuen Stand aufgerufen.
@@ -54,7 +54,7 @@ pub fn start(paths: Paths, with_audio: bool, on_view: impl Fn(View) + Send + 'st
     std::thread::Builder::new().name("core".into()).spawn(move || {
         let mut c = Core { paths, with_audio, cfg, h, mixer: Arc::new(Mutex::new(m)), io: None, streamer: Streamer::start(), heads: HashMap::new(), live: l2, voice: 1, muted: false, capture: None,
             devices: Default::default(), message: String::new(), jobs: 0, installing: false, calibrating: false, recording: false, last_rec: None, tx: t2, on_view: Box::new(on_view),
-            dirty: true, unsaved: None, retry: Instant::now(), calib_since: Instant::now() };
+            dirty: true, unsaved: None, retry: Instant::now(), calib_since: Instant::now(), resend: false };
         c.boot();
         c.run(rx);
     }).expect("Thread");
@@ -92,8 +92,8 @@ impl Core {
         self.dirty = true;
     }
     fn send(&mut self, c: Cmd) {
-        // Ohne laufendes Gerät liest niemand: Kommandos verwerfen, Zustand wird beim Start neu gesetzt
-        let _ = self.h.cmd.push(c);
+        // Liest gerade kein Gerät, läuft der Puffer voll: Zustand später neu setzen
+        if self.h.cmd.push(c).is_err() { self.resend = true }
     }
     /// Läuft ein Gerät, das den Mischer antreibt?
     fn running(&self) -> bool { self.io.as_ref().is_some_and(|i| i.running.cable.is_some() || i.running.headphones.is_some()) }
@@ -117,6 +117,12 @@ impl Core {
                 self.devices = audio::devices();
                 self.restart();
                 self.apply();
+            }
+            if self.resend && self.running() && self.h.cmd.slots() > 200 {
+                self.resend = false;
+                self.apply();
+                let p = self.params();
+                self.send(Cmd::Preset(p));
             }
             if self.calibrating && self.calib_since.elapsed() > Duration::from_secs(8) { self.calibrating = false; self.say("Messung abgebrochen: kein Ton vom Audiogerät."); }
             if self.unsaved.is_some_and(|t| t.elapsed() > Duration::from_millis(800)) {

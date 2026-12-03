@@ -69,6 +69,18 @@ fn peak(a: &AtomicU32, v: f32) { if v > f32::from_bits(a.load(Relaxed)) { a.stor
 
 pub struct Handle { pub cmd: Producer<Cmd>, pub events: Consumer<Event>, pub meters: Arc<Meters> }
 
+/// Winzige Zahlen im Ausklang kosten auf Intel und AMD ein Vielfaches an Rechenzeit: auf null setzen.
+#[inline]
+fn no_denormals() {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let mut c = 0u32;
+        std::arch::asm!("stmxcsr [{}]", in(reg) &mut c);
+        c |= 0x8040;
+        std::arch::asm!("ldmxcsr [{}]", in(reg) &c);
+    }
+}
+
 struct Smooth(f32);
 impl Smooth { #[inline] fn to(&mut self, t: f32) -> f32 { self.0 += (t - self.0) * 0.002; self.0 } }
 
@@ -161,6 +173,7 @@ impl Mixer {
 
     /// `mic` mono, `out` mono (virtuelles Kabel), `mon` Stereo (Kopfhörer). Höchstens MAX_BLOCK Frames.
     pub fn render(&mut self, mic: &[f32], out: &mut [f32], mon: &mut [[f32; 2]]) {
+        no_denormals();
         let n = mic.len();
         debug_assert!(n <= MAX_BLOCK && out.len() == n && mon.len() == n);
         self.commands();

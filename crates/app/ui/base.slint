@@ -115,10 +115,15 @@ export component Fader inherits Rectangle {
 }
 
 export component Field inherits Rectangle {
-    in-out property <string> text <=> input.text;
+    out property <string> text <=> input.text;
     in property <string> hint;
+    // Startwert; wird nur beim Wechsel von `key` neu übernommen, damit Tippen nie überschrieben wird
+    in property <string> value;
+    in property <int> key;
     callback accepted(string);
-    callback left(string);
+    callback edited(string);
+    changed key => { input.text = root.value; }
+    init => { input.text = root.value; }
     height: 34px;
     background: transparent;
     Rectangle { y: parent.height - 1px; height: 1px; background: input.has-focus ? T.accent : T.line; }
@@ -128,7 +133,7 @@ export component Field inherits Rectangle {
         font-family: T.font; font-size: 14px; color: T.text; vertical-alignment: center; single-line: true;
         selection-background-color: T.accent; selection-foreground-color: T.on-accent;
         accepted => { root.accepted(self.text); }
-        changed has-focus => { if (!self.has-focus) { root.left(self.text); } }
+        edited => { root.edited(self.text); }
     }
     public function clear() { input.text = ""; }
 }

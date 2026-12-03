@@ -252,8 +252,8 @@ export component AppWindow inherits Window {
                 if root.side == 1: VerticalLayout {
                     padding: 22px; padding-top: 10px; alignment: start; spacing: 4px;
                     Head { text: "Sound anpassen"; }
-                    Field { hint: "Name"; text: root.edit.name; accepted(t) => { root.rename-sound(root.edit.id, t); } left(t) => { root.rename-sound(root.edit.id, t); } }
-                    Field { hint: "Seite, z. B. Einsatz"; text: root.edit.page; accepted(t) => { root.page-sound(root.edit.id, t); } left(t) => { root.page-sound(root.edit.id, t); } }
+                    Field { hint: "Name"; value: root.edit.name; key: root.edit.id; edited(t) => { root.rename-sound(root.edit.id, t); } }
+                    Field { hint: "Seite, z. B. Einsatz"; value: root.edit.page; key: root.edit.id; edited(t) => { root.page-sound(root.edit.id, t); } }
                     Rectangle { height: 6px; }
                     Fader { label: "Lautstärke"; lo: -24; hi: 12; unit: " dB"; sign: true; zero: "0 dB"; value: root.edit.db; moved(v) => { root.db-sound(root.edit.id, v); } }
                     KeyBtn { key: root.edit.key; waiting: root.capture == "sound"; available: root.hotkeys; set => { root.capture-key("sound"); } clear => { root.clear-key("sound"); } }
@@ -268,7 +268,7 @@ export component AppWindow inherits Window {
                         width: 248px;
                         padding: 22px; padding-top: 10px; alignment: start; spacing: 2px;
                         Head { text: root.voice.builtin ? root.voice.name + " anpassen" : "Eigene Stimme"; }
-                        if !root.voice.builtin: Field { hint: "Name"; text: root.voice.name; accepted(t) => { root.rename-preset(t); } left(t) => { root.rename-preset(t); } }
+                        if !root.voice.builtin: Field { hint: "Name"; value: root.voice.name; key: root.voice.index; edited(t) => { root.rename-preset(t); } }
                         Fader { label: "Tonhöhe"; lo: -12; hi: 12; unit: " HT"; sign: true; zero: "normal"; value: root.voice.pitch; moved(v) => { root.param("pitch", v); } }
                         Fader { label: "Klangfarbe"; lo: -8; hi: 8; sign: true; zero: "normal"; value: root.voice.formant; moved(v) => { root.param("formant", v); } }
                         Fader { label: "Tiefen abschneiden"; lo: 0; hi: 1500; step: 10; unit: " Hz"; zero: "aus"; value: root.voice.low; moved(v) => { root.param("low", v); } }

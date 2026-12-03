@@ -81,8 +81,9 @@ fn out_stream<T: SizedSample + FromSample<f32> + Send + 'static>(d: &Device, c: 
     }, move |e| on_error(e, &broken), None)
 }
 fn on_error(e: cpal::Error, broken: &AtomicBool) {
-    // Nur ein Aussetzer des Systems: weiterlaufen
-    if !matches!(e.kind(), cpal::ErrorKind::Xrun) { broken.store(true, Release) }
+    // Diese Meldungen beenden den Ton nicht, ein Neustart würde ihn nur unterbrechen
+    use cpal::ErrorKind::*;
+    if !matches!(e.kind(), Xrun | RealtimeDenied | DeviceChanged) { broken.store(true, Release) }
 }
 fn build_out(d: &Device, fill: impl FnMut(usize, &mut dyn FnMut([f32; 2])) + Send + 'static, broken: &Arc<AtomicBool>) -> Result<Stream, cpal::Error> {
     let s = d.default_output_config()?;
