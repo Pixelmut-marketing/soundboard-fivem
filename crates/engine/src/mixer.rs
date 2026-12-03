@@ -42,10 +42,20 @@ pub enum Cmd {
     SoundGain(u32, f32),
     StopAll,
     Calibrate(Box<Calibration>),
+    /// Nur für den eigenen Kopfhörer
+    Preview(Box<Voice>),
+    /// Aufnehmen, was die anderen hören
+    Record(Box<Recording>),
+}
+
+/// Testaufnahme mit vorab reserviertem Speicher.
+pub struct Recording { pub data: Vec<f32>, n: usize }
+impl Recording {
+    pub fn new(seconds: f32) -> Self { Self { data: vec![0.0; (seconds * FS) as usize], n: 0 } }
 }
 
 /// Kommt aus dem Audio-Thread zurück, damit dort nichts freigegeben wird.
-pub enum Event { Free(Box<Voice>), Calibrated(Box<Calibration>) }
+pub enum Event { Free(Box<Voice>), Calibrated(Box<Calibration>), Recorded(Box<Recording>) }
 
 #[derive(Default)]
 pub struct Meters { mic: AtomicU32, voice: AtomicU32, music: AtomicU32, sounds: AtomicU32, out: AtomicU32, pub voice_open: AtomicBool }
@@ -71,8 +81,8 @@ pub struct Mixer {
     slots: [Option<Box<Voice>>; SLOTS], music: Option<u32>,
     line: Vec<f32>, lw: usize, sync_cur: f32, sync_fade: f32, sync_next: f32,
     lim_out: Limiter<1>, lim_mon: Limiter<2>,
-    calib: Option<Box<Calibration>>,
-    bus_m: Box<[f32; MAX_BLOCK * 2]>, bus_s: Box<[f32; MAX_BLOCK * 2]>,
+    calib: Option<Box<Calibration>>, recording: Option<Box<Recording>>,
+    bus_p: Box<[f32; MAX_BLOCK * 2]>, bus_m: Box<[f32; MAX_BLOCK * 2]>, bus_s: Box<[f32; MAX_BLOCK * 2]>,
 }
 
 pub fn mixer() -> (Mixer, Handle) {
@@ -88,7 +98,7 @@ pub fn mixer() -> (Mixer, Handle) {
         slots: [const { None }; SLOTS], music: None,
         line: vec![0.0; DELAY], lw: 0, sync_cur: 0.0, sync_fade: 1.0, sync_next: 0.0,
         lim_out: Limiter::new(-1.5), lim_mon: Limiter::new(-1.0),
-        calib: None, bus_m: Box::new([0.0; MAX_BLOCK * 2]), bus_s: Box::new([0.0; MAX_BLOCK * 2]),
+        calib: None, recording: None, bus_p: Box::new([0.0; MAX_BLOCK * 2]), bus_m: Box::new([0.0; MAX_BLOCK * 2]), bus_s: Box::new([0.0; MAX_BLOCK * 2]),
     };
     (m, Handle { cmd: ctx, events: erx, meters })
 }
@@ -138,6 +148,8 @@ impl Mixer {
                 Cmd::SoundGain(id, db) => if let Some(v) = self.voice(id) { v.set_gain(db) },
                 Cmd::StopAll => { self.music = None; for v in self.slots.iter_mut().flatten() { v.pause(false); v.stop() } }
                 Cmd::Calibrate(c) => self.calib = Some(c),
+                Cmd::Preview(mut v) => { v.preview = true; self.add(v); }
+                Cmd::Record(r) => self.recording = Some(r),
             }
         }
     }
@@ -155,10 +167,11 @@ impl Mixer {
 
         self.bus_m[..n * 2].fill(0.0);
         self.bus_s[..n * 2].fill(0.0);
+        self.bus_p[..n * 2].fill(0.0);
         for i in 0..SLOTS {
             let Some(v) = &mut self.slots[i] else { continue };
             let id = v.id;
-            let bus = if v.music { &mut self.bus_m } else { &mut self.bus_s };
+            let bus = if v.preview { &mut self.bus_p } else if v.music { &mut self.bus_m } else { &mut self.bus_s };
             if !v.mix(&mut bus[..n * 2]) {
                 if self.music == Some(id) { self.music = None; }
                 let v = self.slots[i].take().unwrap();
@@ -230,16 +243,22 @@ impl Mixer {
             let o = self.lim_out.run([mix])[0];
             pk_o = pk_o.max(o.abs());
             out[i] = o;
+            if let Some(r) = &mut self.recording { if r.n < r.data.len() { r.data[r.n] = o; r.n += 1; } }
 
             let gmon = self.g_mon.to(t_mon);
             let gself = self.g_self.to(t_self);
             let t = test.unwrap_or(0.0);
             let k = if test.is_some() { 0.0 } else { gmon };
-            mon[i] = self.lim_mon.run([(m[0] * d + s[0] + y * gself) * k + t, (m[1] * d + s[1] + y * gself) * k + t]);
+            mon[i] = self.lim_mon.run([(m[0] * d + s[0] + self.bus_p[i * 2] + y * gself) * k + t, (m[1] * d + s[1] + self.bus_p[i * 2 + 1] + y * gself) * k + t]);
         }
         if self.calib.as_ref().is_some_and(|c| c.done()) {
             if let Some(c) = self.calib.take() {
                 if let Err(rtrb::PushError::Full(e)) = self.ev.push(Event::Calibrated(c)) { std::mem::forget(e); }
+            }
+        }
+        if self.recording.as_ref().is_some_and(|r| r.n >= r.data.len()) {
+            if let Some(r) = self.recording.take() {
+                if let Err(rtrb::PushError::Full(e)) = self.ev.push(Event::Recorded(r)) { std::mem::forget(e); }
             }
         }
         let m = &self.meters;

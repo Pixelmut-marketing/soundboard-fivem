@@ -1,3 +1,284 @@
-fn main() {
-    println!("Hello, world!");
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+mod audio;
+mod config;
+mod core;
+mod hotkeys;
+mod links;
+
+use crate::core::{Level, Live, Msg, Param, Target, Toggle, View};
+use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use std::{cell::RefCell, path::PathBuf, process::Command, rc::Rc, sync::{Arc, Mutex, atomic::Ordering::Relaxed, mpsc::Sender}, time::Duration};
+slint::include_modules!();
+
+const FONT: &str = if cfg!(windows) { "Bahnschrift" } else { "DIN Alternate" };
+const ALL: &str = "Alle";
+const NOT_MEASURED: &str = "nicht gemessen";
+
+struct Ui { win: AppWindow, sounds: Rc<VecModel<SoundItem>>, _timer: Timer }
+struct App { tx: Sender<Msg>, live: Arc<Live>, view: Option<View>, ui: Option<Ui>, page: String, sel: u32 }
+thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
+
+fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> { APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f))) }
+fn send(m: Msg) { with(|a| { let _ = a.tx.send(m); }); }
+fn s(t: impl AsRef<str>) -> SharedString { t.as_ref().into() }
+fn time(sec: f32) -> String { if sec < 10.0 { format!("{sec:.1} s").replace('.', ",") } else { format!("{}:{:02}", sec as u32 / 60, sec as u32 % 60) } }
+fn clock(sec: f32) -> String { format!("{}:{:02}", sec as u32 / 60, sec as u32 % 60) }
+/// Pegel für Anzeigen: -48 dB bis 0 dB auf 0 bis 1
+fn meter(v: f32) -> f32 { if v < 0.004 { 0.0 } else { ((20.0 * v.log10() + 48.0) / 48.0).clamp(0.0, 1.0) } }
+fn open_url(u: &str) {
+    #[cfg(windows)]
+    let _ = Command::new("rundll32").args(["url.dll,FileProtocolHandler", u]).spawn();
+    #[cfg(not(windows))]
+    let _ = Command::new("open").arg(u).spawn();
+}
+fn key(k: &Option<config::Key>) -> SharedString { k.as_ref().map(|k| s(hotkeys::label(k))).unwrap_or_default() }
+
+fn target(a: &App, k: &str) -> Option<Target> {
+    Some(match k { "sound" => Target::Sound(a.sel), "preset" => Target::Preset(a.view.as_ref()?.cfg.preset), "stop" => Target::Stop, "mute" => Target::Mute, _ => Target::Music })
+}
+fn target_name(t: &Option<Target>) -> &'static str {
+    match t { None => "", Some(Target::Sound(_)) => "sound", Some(Target::Preset(_)) => "preset", Some(Target::Stop) => "stop", Some(Target::Mute) => "mute", Some(Target::Music) => "music" }
+}
+
+/// Überträgt den Stand des Kerns in die Oberfläche.
+fn apply(a: &mut App) {
+    let (Some(v), Some(ui)) = (&a.view, &a.ui) else { return };
+    let (w, c) = (&ui.win, &v.cfg);
+    w.global::<T>().set_light(c.light);
+    w.set_muted(v.muted);
+    w.set_message(s(&v.message));
+    w.set_busy(v.busy);
+    w.set_capture(s(target_name(&v.capture)));
+
+    let mut pages: Vec<String> = vec![ALL.into()];
+    for p in c.sounds.iter().map(|x| &x.page).filter(|p| !p.is_empty()) { if !pages.contains(p) { pages.push(p.clone()) } }
+    if !pages.contains(&a.page) { a.page = ALL.into() }
+    w.set_page(s(&a.page));
+    w.set_pages(ModelRc::new(VecModel::from(pages.iter().map(s).collect::<Vec<_>>())));
+    let items: Vec<SoundItem> = c.sounds.iter().filter(|x| a.page == ALL || x.page == a.page)
+        .map(|x| SoundItem { id: x.id as i32, name: s(&x.name), key: key(&x.key), time: s(time(x.seconds)), progress: 0.0, playing: false }).collect();
+    ui.sounds.set_vec(items);
+    w.set_no_sounds(c.sounds.is_empty());
+    w.set_presets(ModelRc::new(VecModel::from(c.presets.iter().enumerate().map(|(i, p)| PresetItem { name: s(&p.name), key: key(&p.key), active: i == c.preset }).collect::<Vec<_>>())));
+    let playing = v.music.map(|m| m.0);
+    w.set_songs(ModelRc::new(VecModel::from(c.songs.iter().map(|x| SongItem { id: x.id as i32, title: s(&x.title), time: s(clock(x.seconds)), playing: playing == Some(x.id) }).collect::<Vec<_>>())));
+    if let Some(x) = c.sounds.iter().find(|x| x.id == a.sel) { w.set_edit(Edit { id: x.id as i32, name: s(&x.name), page: s(&x.page), key: key(&x.key), db: x.db }) }
+    let p = &c.presets[c.preset];
+    w.set_voice(Voice { index: c.preset as i32, name: s(&p.name), key: key(&p.key), builtin: p.builtin.is_some(), pitch: p.pitch, formant: p.formant, low: p.low_cut, high: if p.high_cut <= 0.0 { 12_000.0 } else { p.high_cut },
+        drive: p.drive, presence: p.presence, noise: p.noise, squelch: p.squelch, rotor: p.rotor, compress: p.compress, gain: p.gain_db });
+    w.set_mix(Mix { mic: c.mic_db, music: c.music_db, sounds: c.sounds_db, monitor: c.monitor_db, reverb: c.reverb, size: c.reverb_size, gate_db: c.gate_db, self_listen: c.self_listen, gate: c.gate, auto: c.auto_level, duck: c.duck, light: c.light, tray: c.close_to_tray });
+    let r = &v.running;
+    w.set_setup(Setup { cable: s(r.cable.as_deref().unwrap_or("")), mic: s(r.mic.as_deref().unwrap_or("")), head: s(r.headphones.as_deref().unwrap_or("")), problem: s(r.problem.as_deref().unwrap_or("")),
+        sync: s(c.sync.map(|x| format!("{:.0} ms ausgeglichen", x / engine::FS * 1000.0)).unwrap_or(NOT_MEASURED.into())), tools: v.tools, recording: v.recording, calibrating: v.calibrating, has_rec: v.has_recording,
+        key_stop: key(&c.key_stop), key_mute: key(&c.key_mute), key_music: key(&c.key_music) });
+    let list = |d: &[audio::Dev], run: &Option<String>| ModelRc::new(VecModel::from(d.iter().map(|x| DevItem { id: s(&x.id), name: s(&x.name), active: run.as_deref() == Some(x.name.as_str()) }).collect::<Vec<_>>()));
+    w.set_mics(list(&v.devices.inputs, &r.mic));
+    w.set_heads(list(&v.devices.outputs, &r.headphones));
+    let song = v.music.and_then(|(id, p)| c.songs.iter().find(|x| x.id == id).map(|x| (x, p)));
+    w.set_song_on(song.is_some());
+    w.set_song_paused(song.is_some_and(|x| x.1));
+    w.set_song_title(s(song.map(|x| x.0.title.as_str()).unwrap_or("")));
+    w.set_song_len(s(song.map(|x| clock(x.0.seconds)).unwrap_or_default()));
+    if song.is_none() { w.set_song_progress(0.0) }
+}
+
+struct Seen { lv: [f32; 5], hold: [u32; 3] }
+/// Bewegte Anzeigen. Schreibt nur geänderte Werte, sonst wird nichts neu gezeichnet.
+fn tick(seen: &mut Seen) {
+    with(|a| {
+        let Some(ui) = &a.ui else { return };
+        let w = &ui.win;
+        let lv = a.live.meters.take().map(meter);
+        for i in 0..5 {
+            // Anstieg sofort, Abfall weich, gerundet auf 1/200
+            let x = lv[i].max(seen.lv[i] - 0.06);
+            seen.lv[i] = if x < 0.01 { 0.0 } else { (x * 200.0).round() / 200.0 };
+        }
+        let (mic, voice, music, sounds, out) = (seen.lv[0], seen.lv[1], seen.lv[2], seen.lv[3], seen.lv[4]);
+        if w.get_lv_mic() != mic { w.set_lv_mic(mic) }
+        if w.get_lv_voice() != voice { w.set_lv_voice(voice) }
+        if w.get_lv_music() != music { w.set_lv_music(music) }
+        if w.get_lv_sounds() != sounds { w.set_lv_sounds(sounds) }
+        if w.get_out_level() != out { w.set_out_level(out) }
+        for (h, v) in seen.hold.iter_mut().zip([voice, music, sounds]) { *h = if v > 0.18 { 15 } else { h.saturating_sub(1) } }
+        let muted = a.view.as_ref().is_some_and(|v| v.muted);
+        let mut parts = Vec::new();
+        if seen.hold[0] > 0 && !muted { parts.push("deine Stimme") }
+        if seen.hold[1] > 0 { parts.push("Musik") }
+        if seen.hold[2] > 0 { parts.push("Sounds") }
+        let cable = a.view.as_ref().is_some_and(|v| v.running.cable.is_some());
+        let t = match (cable, parts.len()) {
+            (false, _) => "Das virtuelle Mikrofon fehlt noch".to_string(),
+            (_, 0) if muted => "Dein Mikrofon ist stumm".into(),
+            (_, 0) => "Gerade ist nichts zu hören".into(),
+            (_, 1) => format!("Im Spiel zu hören: {}", parts[0]),
+            (_, n) => format!("Im Spiel zu hören: {} und {}", parts[..n - 1].join(", "), parts[n - 1]),
+        };
+        if w.get_hears() != t.as_str() { w.set_hears(s(t)) }
+        {
+            let p = a.live.playing.lock().unwrap();
+            for i in 0..ui.sounds.row_count() {
+                let Some(mut r) = ui.sounds.row_data(i) else { continue };
+                let cur = p.iter().rev().find(|x| x.sound as i32 == r.id);
+                let pr = cur.map(|x| (x.status.pos.load(Relaxed) as f32 / x.frames.max(1) as f32 * 100.0).round() / 100.0).unwrap_or(0.0);
+                if r.playing != cur.is_some() || r.progress != pr { r.playing = cur.is_some(); r.progress = pr; ui.sounds.set_row_data(i, r) }
+            }
+        }
+        if let Some(m) = a.live.music.lock().unwrap().as_ref() {
+            let pos = m.status.pos.load(Relaxed);
+            let pr = (pos as f32 / m.frames.max(1) as f32 * 500.0).round() / 500.0;
+            if w.get_song_progress() != pr { w.set_song_progress(pr) }
+            let t = clock(pos as f32 / engine::FS);
+            if w.get_song_pos() != t.as_str() { w.set_song_pos(s(t)) }
+        }
+    });
+}
+
+fn create() -> Result<(), slint::PlatformError> {
+    let w = AppWindow::new()?;
+    w.global::<T>().set_font(s(FONT));
+    w.set_hotkeys(hotkeys::AVAILABLE);
+    let sounds = Rc::new(VecModel::default());
+    w.set_sounds(ModelRc::from(sounds.clone()));
+    w.on_play(|i| send(Msg::Play(i as u32)));
+    w.on_preview(|i| send(Msg::Preview(i as u32)));
+    w.on_select_sound(|i| { with(|a| { a.sel = i as u32; apply(a) }); });
+    w.on_rename_sound(|i, t| if !t.trim().is_empty() { send(Msg::Rename(i as u32, t.to_string())) });
+    w.on_page_sound(|i, t| send(Msg::Page(i as u32, t.to_string())));
+    w.on_db_sound(|i, v| send(Msg::SoundDb(i as u32, v)));
+    w.on_remove_sound(|i| send(Msg::Remove(i as u32)));
+    w.on_import_sounds(|| {
+        // Der Dialog blockiert, deshalb nicht innerhalb von `with`
+        if let Some(f) = rfd::FileDialog::new().set_title("Sounds hinzufügen").add_filter("Audio", &["mp3", "wav", "ogg", "m4a", "aac", "flac", "mp4"]).pick_files() { send(Msg::Import(f)) }
+    });
+    w.on_select_page(|p| { with(|a| { a.page = p.to_string(); apply(a) }); });
+    w.on_preset(|i| send(Msg::Preset(i as usize)));
+    w.on_param(|n, v| {
+        let p = match n.as_str() { "pitch" => Param::Pitch, "formant" => Param::Formant, "low" => Param::LowCut, "high" => Param::HighCut, "drive" => Param::Drive, "presence" => Param::Presence, "noise" => Param::Noise, "squelch" => Param::Squelch, "rotor" => Param::Rotor, "compress" => Param::Compress, _ => Param::Gain };
+        // Regler ganz rechts bedeutet: Höhen nicht abschneiden
+        send(Msg::Param(p, if matches!(p, Param::HighCut) && v >= 12_000.0 { 0.0 } else { v }))
+    });
+    w.on_voice_action(|n| { let i = with(|a| a.view.as_ref().map(|v| v.cfg.preset)).flatten(); if let Some(i) = i { send(match n.as_str() { "new" => Msg::NewPreset, "reset" => Msg::ResetPreset(i), _ => Msg::DeletePreset(i) }) } });
+    w.on_rename_preset(|t| { let i = with(|a| a.view.as_ref().map(|v| v.cfg.preset)).flatten(); if let Some(i) = i { send(Msg::RenamePreset(i, t.to_string())) } });
+    w.on_level(|n, v| send(Msg::Level(match n.as_str() { "mic" => Level::Mic, "music" => Level::Music, "sounds" => Level::Sounds, "monitor" => Level::Monitor, "reverb" => Level::Reverb, "size" => Level::ReverbSize, _ => Level::Gate }, v)));
+    w.on_toggle(|n| send(Msg::Toggle(match n.as_str() { "self" => Toggle::SelfListen, "gate" => Toggle::Gate, "auto" => Toggle::AutoLevel, "duck" => Toggle::Duck, "light" => Toggle::Light, _ => Toggle::CloseToTray })));
+    w.on_stop_all(|| send(Msg::StopAll));
+    w.on_mute(|| send(Msg::Mute));
+    w.on_link(|u| send(Msg::Link(u.to_string())));
+    w.on_play_song(|i| send(Msg::PlaySong(i as u32)));
+    w.on_remove_song(|i| send(Msg::RemoveSong(i as u32)));
+    w.on_music(|n| send(if n == "stop" { Msg::MusicStop } else { Msg::MusicToggle }));
+    w.on_seek(|t| send(Msg::Seek(t)));
+    w.on_capture_key(|n| { with(|a| { let t = target(a, &n); let _ = a.tx.send(Msg::Capture(t)); }); });
+    w.on_clear_key(|n| { with(|a| if let Some(t) = target(a, &n) { let _ = a.tx.send(Msg::ClearKey(t)); }); });
+    w.on_device(|k, id| send(Msg::Device(k.chars().next().unwrap_or('m'), id.to_string())));
+    w.on_action(|n| match n.as_str() {
+        "vbcable" => open_url("https://www.vb-cable.com"),
+        "refresh" | "setup-open" => send(Msg::Refresh),
+        "setup-close" => send(Msg::SetupDone),
+        "calibrate" => send(Msg::Calibrate),
+        "clear-sync" => send(Msg::ClearSync),
+        "record" => send(Msg::Record),
+        "tools" => send(Msg::InstallTools),
+        "save-rec" => if let Some(p) = rfd::FileDialog::new().set_file_name("testaufnahme.wav").add_filter("WAV", &["wav"]).save_file() { send(Msg::SaveRecording(p)) },
+        _ => {}
+    });
+    w.window().on_close_requested(|| {
+        let tray = with(|a| a.view.as_ref().is_none_or(|v| v.cfg.close_to_tray)).unwrap_or(true);
+        // Fenster erst nach diesem Aufruf freigeben
+        Timer::single_shot(Duration::ZERO, move || if tray { close() } else { quit() });
+        CloseRequestResponse::HideWindow
+    });
+    let timer = Timer::default();
+    let mut seen = Seen { lv: [0.0; 5], hold: [0; 3] };
+    timer.start(TimerMode::Repeated, Duration::from_millis(66), move || tick(&mut seen));
+    w.show()?;
+    with(|a| {
+        if a.view.as_ref().is_some_and(|v| !v.cfg.setup_done) { w.set_show_setup(true) }
+        a.ui = Some(Ui { win: w, sounds, _timer: timer });
+        apply(a)
+    });
+    Ok(())
+}
+/// Oberfläche komplett entladen, der Audiokern läuft weiter.
+fn close() { let ui = with(|a| a.ui.take()).flatten(); if let Some(u) = ui { let _ = u.win.hide(); } }
+fn open() {
+    let there = with(|a| a.ui.as_ref().map(|u| u.win.as_weak())).flatten();
+    match there.and_then(|w| w.upgrade()) { Some(w) => { w.window().set_minimized(false); let _ = w.show(); } None => { let _ = create(); } }
+}
+fn quit() { send(Msg::Quit); close(); std::thread::sleep(Duration::from_millis(150)); let _ = slint::quit_event_loop(); }
+
+#[cfg(windows)]
+fn already_running() -> bool {
+    use windows_sys::Win32::{Foundation::{ERROR_ALREADY_EXISTS, GetLastError}, System::Threading::CreateMutexW};
+    let n: Vec<u16> = "Local\\SoundboardFiveM\0".encode_utf16().collect();
+    unsafe { CreateMutexW(std::ptr::null(), 0, n.as_ptr()); GetLastError() == ERROR_ALREADY_EXISTS }
+}
+#[cfg(not(windows))]
+fn already_running() -> bool { false }
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if already_running() { return Ok(()) }
+    let paths = config::Paths::new()?;
+    let latest: Arc<Mutex<Option<View>>> = Arc::default();
+    let l2 = latest.clone();
+    let with_audio = std::env::var_os("SOUNDBOARD_NO_AUDIO").is_none();
+    let (tx, live) = core::start(paths, with_audio, move |v| {
+        *l2.lock().unwrap() = Some(v);
+        let l = l2.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            let v = l.lock().unwrap().take();
+            if let Some(v) = v { with(|a| { let first = a.view.is_none(); if first && !v.cfg.setup_done { if let Some(u) = &a.ui { u.win.set_show_setup(true) } } a.view = Some(v); apply(a) }); }
+        });
+    });
+    APP.with(|a| *a.borrow_mut() = Some(App { tx, live, view: None, ui: None, page: ALL.into(), sel: 0 }));
+    let imports: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).filter(|p| p.is_file()).collect();
+    if !imports.is_empty() { send(Msg::Import(imports)) }
+    let tray = Tray::new()?;
+    tray.set_pic(icon());
+    tray.on_open(|| Timer::single_shot(Duration::ZERO, open));
+    tray.on_quit(|| Timer::single_shot(Duration::ZERO, quit));
+    if std::env::var_os("SOUNDBOARD_HIDDEN").is_none() { create()?; }
+    if let Some(v) = latest.lock().unwrap().take() { with(|a| { a.view = Some(v); apply(a) }); }
+    #[cfg(feature = "shot")]
+    shots();
+    slint::run_event_loop_until_quit()?;
+    Ok(())
+}
+fn icon() -> slint::Image {
+    // Gleiches Motiv wie das Programmsymbol, direkt gezeichnet
+    const N: u32 = 32;
+    let mut b = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(N, N);
+    for (i, p) in b.make_mut_slice().iter_mut().enumerate() {
+        let (x, y) = (i as u32 % N, i as u32 / N);
+        let bar = |top: u32, len: u32| (top..top + 4).contains(&y) && (6..6 + len).contains(&x);
+        *p = if bar(14, 20) { [240, 163, 94, 255].into() } else if bar(8, 11) || bar(20, 15) { [236, 232, 223, 255].into() } else { [21, 22, 20, 255].into() };
+    }
+    slint::Image::from_rgba8(b)
+}
+
+/// SHOT=Ordner: fotografiert die Ansichten und beendet sich.
+#[cfg(feature = "shot")]
+fn shots() {
+    let dir = std::env::var("SHOT").expect("SHOT");
+    let step = Rc::new(std::cell::Cell::new(0));
+    let t = Box::leak(Box::new(Timer::default()));
+    let views: &[(&str, u32, u32, i32, bool, bool, bool)] = &[("haupt", 1080, 720, 0, false, false, false), ("sound", 1080, 720, 1, false, false, false), ("stimme", 1080, 720, 2, false, false, false), ("titel", 1080, 720, 0, true, false, false),
+        ("einrichten", 1280, 900, 0, false, true, false), ("klein", 820, 600, 0, false, false, false), ("klein-einrichten", 820, 600, 0, false, true, false), ("gross", 1920, 1080, 0, false, false, false), ("hell", 1080, 720, 0, false, false, true)];
+    t.start(TimerMode::Repeated, Duration::from_millis(500), move || {
+        let i = step.get();
+        step.set(i + 1);
+        let (n, shoot) = (i / 3, i % 3);
+        let Some(v) = views.get(n) else { let _ = slint::quit_event_loop(); return };
+        let w = with(|a| a.ui.as_ref().map(|u| u.win.clone_strong())).flatten().expect("Fenster");
+        match shoot {
+            0 => {
+                w.window().set_size(slint::LogicalSize::new(v.1 as f32, v.2 as f32));
+                w.set_side(v.3); w.set_show_songs(v.4); w.set_show_setup(v.5); w.global::<T>().set_light(v.6);
+                if v.3 == 1 { w.invoke_select_sound(1); }
+            }
+            2 => { let b = w.window().take_snapshot().expect("Foto"); std::fs::write(format!("{dir}/{}_{}x{}.rgba", v.0, b.width(), b.height()), b.as_bytes()).unwrap(); }
+            _ => {}
+        }
+    });
 }

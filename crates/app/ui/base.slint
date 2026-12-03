@@ -1,0 +1,154 @@
+export global T {
+    in property <bool> light: false;
+    in property <string> font: "Bahnschrift";
+    out property <color> bg: light ? #f3f1eb : #151614;
+    out property <color> raised: light ? #e9e6dd : #1c1e1b;
+    out property <color> hover: light ? #e2ded3 : #23251f;
+    out property <color> line: light ? #d6d2c6 : #2c2e29;
+    out property <color> text: light ? #1d1e1b : #ece8df;
+    out property <color> dim: light ? #66635a : #98958b;
+    out property <color> faint: light ? #8e8a7f : #6d6b63;
+    out property <color> accent: light ? #b9560f : #f0a35e;
+    out property <color> on-accent: light ? #ffffff : #1a1207;
+    out property <color> danger: light ? #b8321e : #f0705c;
+}
+
+export component Txt inherits Text {
+    font-family: T.font;
+    color: T.text;
+    font-size: 14px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component Head inherits Txt {
+    color: T.dim;
+    font-size: 13px;
+    height: 34px;
+}
+
+export component Rule inherits Rectangle { background: T.line; }
+
+export component Btn inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary: false;
+    in property <bool> active: false;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    in property <bool> framed: false;
+    callback clicked;
+    height: 32px;
+    border-width: framed && !primary ? 1px : 0px;
+    border-color: ta.has-hover && enabled ? T.dim : T.line;
+    min-width: t.preferred-width + (primary || active || framed ? 28px : 16px);
+    border-radius: 3px;
+    background: !enabled ? transparent : primary ? (ta.has-hover ? T.accent.brighter(12%) : T.accent)
+        : active ? T.danger : ta.has-hover ? T.hover : transparent;
+    t := Txt {
+        text: root.text;
+        horizontal-alignment: center;
+        width: 100%;
+        height: 100%;
+        color: !root.enabled ? T.faint : root.primary ? T.on-accent : root.active ? T.bg : root.danger ? T.danger : ta.has-hover ? T.text : T.dim;
+    }
+    ta := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+export component Switch inherits Rectangle {
+    in property <string> text;
+    in property <bool> on;
+    callback toggled;
+    height: 32px;
+    Txt { text: root.text; x: 0; width: parent.width - 44px; height: 100%; color: ta.has-hover || root.on ? T.text : T.dim; }
+    Rectangle {
+        x: parent.width - 30px; y: 8px; width: 30px; height: 16px; border-radius: 8px;
+        background: root.on ? T.accent : T.line;
+        Rectangle {
+            width: 10px; height: 10px; border-radius: 5px; y: 3px;
+            x: root.on ? 17px : 3px;
+            background: root.on ? T.on-accent : T.dim;
+            animate x { duration: 110ms; easing: ease-out; }
+        }
+    }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.toggled(); } }
+}
+
+export component Fader inherits Rectangle {
+    in property <string> label;
+    in property <float> lo: 0;
+    in property <float> hi: 1;
+    in property <float> def: 0;
+    in property <float> value;
+    in property <string> unit;
+    in property <float> scale: 1;
+    in property <float> step: 0.5;
+    in property <bool> sign: false;
+    in property <string> zero;
+    in property <string> full;
+    in property <float> level: 0;
+    callback moved(float);
+    property <float> drag;
+    property <float> shown: ta.pressed ? drag : value;
+    property <float> pos: max(0, min(1, (shown - root.lo) / (root.hi - root.lo)));
+    property <float> num: Math.round(shown * scale * 10) / 10;
+    function at(x: length) -> float {
+        return Math.round((root.lo + max(0, min(1, x / root.width)) * (root.hi - root.lo)) / root.step) * root.step;
+    }
+    height: 46px;
+    Txt { x: 0; y: 2px; height: 20px; width: parent.width - 80px; text: root.label; font-size: 13px; color: ta.has-hover || ta.pressed ? T.text : T.dim; }
+    Txt {
+        x: parent.width - 80px; y: 2px; height: 20px; width: 80px; horizontal-alignment: right; font-size: 13px;
+        text: (root.full != "" && root.shown >= root.hi) ? root.full : (root.zero != "" && root.num == 0) ? root.zero : ((root.sign && root.num > 0 ? "+" : "") + root.num + root.unit);
+    }
+    Rectangle { x: 0; y: 31px; height: 2px; width: 100%; background: T.line; }
+    Rectangle { x: 0; y: 31px; height: 2px; width: parent.width * root.pos; background: T.dim; }
+    Rectangle { x: 0; y: 31px; height: 2px; width: parent.width * min(1, root.level); background: T.accent; visible: root.level > 0.005; }
+    Rectangle { x: (parent.width - self.width) * root.pos; y: 24px; width: 4px; height: 16px; border-radius: 1px; background: ta.has-hover || ta.pressed ? T.accent : T.text; }
+    ta := TouchArea {
+        mouse-cursor: ew-resize;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { root.drag = root.at(self.mouse-x); root.moved(root.drag); }
+        }
+        moved => { root.drag = root.at(self.mouse-x); root.moved(root.drag); }
+        double-clicked => { root.drag = root.def; root.moved(root.def); }
+    }
+}
+
+export component Field inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> hint;
+    callback accepted(string);
+    callback left(string);
+    height: 34px;
+    background: transparent;
+    Rectangle { y: parent.height - 1px; height: 1px; background: input.has-focus ? T.accent : T.line; }
+    Txt { visible: input.text == ""; text: root.hint; color: T.faint; height: 100%; width: 100%; }
+    input := TextInput {
+        width: 100%; height: 100%;
+        font-family: T.font; font-size: 14px; color: T.text; vertical-alignment: center; single-line: true;
+        selection-background-color: T.accent; selection-foreground-color: T.on-accent;
+        accepted => { root.accepted(self.text); }
+        changed has-focus => { if (!self.has-focus) { root.left(self.text); } }
+    }
+    public function clear() { input.text = ""; }
+}
+
+export component KeyBtn inherits Rectangle {
+    in property <string> key;
+    in property <bool> waiting;
+    in property <bool> available: true;
+    callback set;
+    callback clear;
+    height: 32px;
+    Txt { x: 0; text: "Taste"; width: 60px; height: 100%; font-size: 13px; color: T.dim; }
+    Rectangle {
+        x: 60px; width: parent.width - 60px - (root.key != "" && !root.waiting ? 72px : 0px); height: 100%;
+        Txt {
+            width: 100%; height: 100%;
+            text: !root.available ? "nur unter Windows" : root.waiting ? "Taste drücken, Esc bricht ab" : root.key != "" ? root.key : "festlegen";
+            color: root.waiting ? T.accent : ta.has-hover ? T.text : root.key != "" ? T.text : T.faint;
+        }
+        ta := TouchArea { enabled: root.available; mouse-cursor: pointer; clicked => { root.set(); } }
+    }
+    if root.key != "" && !root.waiting: Btn { x: parent.width - 72px; width: 72px; text: "löschen"; clicked => { root.clear(); } }
+}

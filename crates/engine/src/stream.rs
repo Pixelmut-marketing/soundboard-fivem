@@ -21,6 +21,8 @@ pub struct Voice {
     paused: bool,
     /// Vom Mischer gesetzt: gehört auf den Musikkanal
     pub music: bool,
+    /// Nur im Kopfhörer, nicht für die anderen
+    pub preview: bool,
     pub status: Arc<Status>, pos: u64,
 }
 impl Voice {
@@ -94,7 +96,7 @@ impl Streamer {
         let g = gain * db_to_lin(db);
         Ok(Box::new(Voice {
             id, head, hp: 0, rx, eof, gain: g, target: g, base: gain,
-            fade: if from == 0 { 1.0 } else { 0.0 }, fade_to: 1.0, fade_step: 1.0 / 480.0, paused: false, music: false,
+            fade: if from == 0 { 1.0 } else { 0.0 }, fade_to: 1.0, fade_step: 1.0 / 480.0, paused: false, music: false, preview: false,
             status: Arc::new(Status { pos: AtomicU64::new(from), ..Default::default() }), pos: from,
         }))
     }

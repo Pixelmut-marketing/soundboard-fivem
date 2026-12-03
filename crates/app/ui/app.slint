@@ -1,0 +1,408 @@
+import { T, Txt, Head, Rule, Btn, Switch, Fader, Field, KeyBtn } from "base.slint";
+export { T }
+
+export struct SoundItem { id: int, name: string, key: string, time: string, progress: float, playing: bool }
+export struct PresetItem { name: string, key: string, active: bool }
+export struct SongItem { id: int, title: string, time: string, playing: bool }
+export struct DevItem { id: string, name: string, active: bool }
+export struct Edit { id: int, name: string, page: string, key: string, db: float }
+export struct Voice { index: int, name: string, key: string, builtin: bool, pitch: float, formant: float, low: float, high: float, drive: float, presence: float, noise: float, squelch: float, rotor: float, compress: float, gain: float }
+export struct Mix { mic: float, music: float, sounds: float, monitor: float, reverb: float, size: float, gate-db: float, self-listen: bool, gate: bool, auto: bool, duck: bool, light: bool, tray: bool }
+export struct Setup { cable: string, mic: string, head: string, problem: string, sync: string, tools: bool, recording: bool, calibrating: bool, has-rec: bool, key-stop: string, key-mute: string, key-music: string }
+
+component Tile inherits Rectangle {
+    in property <SoundItem> s;
+    in property <bool> selected;
+    callback play;
+    callback edit;
+    background: ta.pressed ? T.hover : ta.has-hover || more.has-hover || selected ? T.raised : transparent;
+    Rectangle { x: 0; y: 0; height: 100%; width: root.s.playing ? parent.width * root.s.progress : 0px; background: T.accent.with-alpha(22%); }
+    Rectangle { x: 0; y: parent.height - 1px; height: 1px; width: 100%; background: T.line; }
+    Rectangle { x: parent.width - 1px; y: 0; width: 1px; height: 100%; background: T.line; }
+    Rectangle { x: 0; y: 0; width: 2px; height: 100%; background: root.s.playing || root.selected ? T.accent : transparent; }
+    Txt { x: 14px; y: 12px; width: parent.width - 28px; height: 22px; font-size: 16px; text: root.s.name; color: root.s.playing ? T.accent : T.text; }
+    Txt { x: 14px; y: 40px; width: parent.width - 90px; height: 18px; font-size: 13px; color: T.dim; text: root.s.key != "" ? root.s.key : root.s.time; }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.play(); }
+        pointer-event(e) => { if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) { root.edit(); } } }
+    if ta.has-hover || more.has-hover || root.selected: Txt { x: parent.width - 82px; y: 40px; width: 70px; height: 18px; font-size: 13px; horizontal-alignment: right; text: "anpassen"; color: more.has-hover ? T.accent : T.dim; }
+    more := TouchArea { x: parent.width - 86px; y: 34px; width: 86px; height: 34px; mouse-cursor: pointer; clicked => { root.edit(); } }
+}
+
+component DevList inherits VerticalLayout {
+    in property <[DevItem]> items;
+    in property <string> empty;
+    callback pick(string);
+    if items.length == 0: Txt { height: 30px; text: root.empty; color: T.danger; }
+    for d in items: Rectangle {
+        height: 32px;
+        background: dt.has-hover ? T.hover : transparent;
+        Rectangle { x: 0; width: 2px; height: 100%; background: d.active ? T.accent : T.line; }
+        Txt { x: 12px; width: parent.width - 16px; height: 100%; text: d.name; color: d.active ? T.text : T.dim; }
+        dt := TouchArea { mouse-cursor: pointer; clicked => { root.pick(d.id); } }
+    }
+}
+
+component Step inherits VerticalLayout {
+    in property <string> title;
+    in property <string> state;
+    in property <bool> ok;
+    in property <string> info;
+    padding-bottom: 30px;
+    Rectangle { height: 1px; background: T.line; }
+    HorizontalLayout {
+        height: 42px;
+        Txt { text: root.title; font-size: 17px; horizontal-stretch: 1; }
+        Txt { text: root.state; font-size: 13px; color: root.ok ? T.accent : T.dim; horizontal-alignment: right; max-width: 260px; }
+    }
+    Txt { text: root.info; color: T.dim; wrap: word-wrap; overflow: clip; vertical-alignment: top; }
+    Rectangle { height: 8px; }
+    @children
+}
+
+export component AppWindow inherits Window {
+    title: "Soundboard";
+    icon: @image-url("../assets/icon.png");
+    min-width: 820px;
+    min-height: 600px;
+    preferred-width: 1080px;
+    preferred-height: 720px;
+    background: T.bg;
+    default-font-family: T.font;
+
+    in property <string> hears;
+    in property <bool> muted;
+    in property <float> out-level;
+    in property <float> lv-voice;
+    in property <float> lv-music;
+    in property <float> lv-sounds;
+    in property <float> lv-mic;
+    in property <string> message;
+    in property <bool> busy;
+    in property <bool> hotkeys: true;
+    in property <string> capture;
+    in property <[string]> pages;
+    in property <string> page;
+    in property <[SoundItem]> sounds;
+    in property <bool> no-sounds;
+    in property <[PresetItem]> presets;
+    in property <[SongItem]> songs;
+    in property <Edit> edit;
+    in property <Voice> voice;
+    in property <Mix> mix;
+    in property <Setup> setup;
+    in property <[DevItem]> mics;
+    in property <[DevItem]> heads;
+    in property <string> song-title;
+    in property <string> song-pos;
+    in property <string> song-len;
+    in property <float> song-progress;
+    in property <bool> song-on;
+    in property <bool> song-paused;
+    in-out property <bool> show-setup;
+    in-out property <bool> show-songs;
+    // 0 Mischung, 1 Sound, 2 Stimme
+    in-out property <int> side: 0;
+
+    callback play(int);
+    callback preview(int);
+    callback select-sound(int);
+    callback rename-sound(int, string);
+    callback page-sound(int, string);
+    callback db-sound(int, float);
+    callback remove-sound(int);
+    callback import-sounds;
+    callback select-page(string);
+    callback preset(int);
+    callback param(string, float);
+    callback voice-action(string);
+    callback rename-preset(string);
+    callback level(string, float);
+    callback toggle(string);
+    callback stop-all;
+    callback mute;
+    callback link(string);
+    callback play-song(int);
+    callback remove-song(int);
+    callback music(string);
+    callback seek(float);
+    callback capture-key(string);
+    callback clear-key(string);
+    callback device(string, string);
+    callback action(string);
+
+    // Signallinie: was die anderen hören
+    Rectangle { x: 0; y: 0; width: 100%; height: 3px; background: T.line; }
+    Rectangle { x: 0; y: 0; height: 3px; width: parent.width * min(1, root.out-level); background: root.muted ? T.danger : T.accent; }
+
+    VerticalLayout {
+        padding-top: 3px;
+        HorizontalLayout {
+            height: 64px;
+            padding-left: 24px;
+            padding-right: 16px;
+            spacing: 4px;
+            Txt { text: root.hears; font-size: 20px; horizontal-stretch: 1; color: root.muted ? T.danger : T.text; }
+            VerticalLayout { alignment: center; Btn { text: root.muted ? "Mikrofon ist stumm" : "Stumm schalten"; active: root.muted; clicked => { root.mute(); } } }
+            VerticalLayout { alignment: center; Btn { text: "Alles stoppen"; clicked => { root.stop-all(); } } }
+            VerticalLayout { alignment: center; Btn { text: root.show-setup ? "Fertig" : "Einrichten"; primary: root.show-setup;
+                clicked => { root.show-setup = !root.show-setup; root.action(root.show-setup ? "setup-open" : "setup-close"); } } }
+        }
+        Rectangle { height: 1px; background: T.line; }
+
+        if !root.show-setup: HorizontalLayout {
+            vertical-stretch: 1;
+            // Stimme
+            VerticalLayout {
+                width: 196px;
+                padding-top: 10px;
+                HorizontalLayout { padding-left: 24px; Head { text: "Stimme"; } }
+                Flickable {
+                    vertical-stretch: 1;
+                    content-height: root.presets.length * 44px;
+                    for p[i] in root.presets: Rectangle {
+                        y: i * 44px; height: 44px; width: parent.width;
+                        background: pt.has-hover ? T.raised : transparent;
+                        Rectangle { x: 0; width: 3px; height: 100%; background: p.active ? T.accent : transparent; }
+                        Txt { x: 24px; width: parent.width - 30px; height: p.key != "" ? 26px : 44px; y: p.key != "" ? 3px : 0px; font-size: 17px; text: p.name; color: p.active ? T.accent : T.text; }
+                        if p.key != "": Txt { x: 24px; y: 25px; height: 15px; width: parent.width - 30px; font-size: 12px; color: T.dim; text: p.key; }
+                        pt := TouchArea { mouse-cursor: pointer; clicked => { root.preset(i); }
+                            double-clicked => { root.preset(i); root.side = 2; } }
+                    }
+                }
+                HorizontalLayout { padding: 10px; padding-left: 16px; alignment: start; Btn { text: "Stimme anpassen"; clicked => { root.side = root.side == 2 ? 0 : 2; } } }
+            }
+            Rectangle { width: 1px; background: T.line; }
+            // Sounds und Titel
+            VerticalLayout {
+                horizontal-stretch: 1;
+                HorizontalLayout {
+                    height: 54px;
+                    padding-left: 12px; padding-right: 10px; padding-top: 10px;
+                    spacing: 2px;
+                    alignment: space-between;
+                    HorizontalLayout {
+                        for pg in root.pages: Btn { text: pg; width: self.min-width; clicked => { root.show-songs = false; root.select-page(pg); }
+                            Rectangle { x: 8px; y: parent.height - 3px; width: parent.width - 16px; height: 2px; background: !root.show-songs && root.page == pg ? T.accent : transparent; } }
+                        Btn { text: "Titel"; width: self.min-width; clicked => { root.show-songs = true; }
+                            Rectangle { x: 8px; y: parent.height - 3px; width: parent.width - 16px; height: 2px; background: root.show-songs ? T.accent : transparent; } }
+                    }
+                    Btn { text: "Sound hinzufügen"; width: self.min-width; clicked => { root.import-sounds(); } }
+                }
+                Rectangle { height: 1px; background: T.line; }
+                if !root.show-songs: Rectangle {
+                    vertical-stretch: 1;
+                    clip: true;
+                    grid := Flickable {
+                        property <int> cols: max(2, floor(self.width / 190px));
+                        property <length> tw: self.width / self.cols;
+                        content-height: ceil(root.sounds.length / self.cols) * 70px;
+                        for s[i] in root.sounds: Tile {
+                            x: mod(i, grid.cols) * grid.tw; y: floor(i / grid.cols) * 70px; width: grid.tw; height: 70px;
+                            s: s;
+                            selected: root.side == 1 && root.edit.id == s.id;
+                            play => { root.play(s.id); }
+                            edit => { root.select-sound(s.id); root.side = 1; }
+                        }
+                    }
+                    if root.no-sounds: VerticalLayout {
+                        alignment: center; padding: 40px; spacing: 12px;
+                        Txt { text: "Noch keine Sounds"; font-size: 26px; horizontal-alignment: center; }
+                        Txt { text: "Füge MP3, WAV, OGG, M4A oder FLAC hinzu. Danach legst du für jeden Sound eine Taste fest."; color: T.dim; wrap: word-wrap; horizontal-alignment: center; }
+                        HorizontalLayout { alignment: center; Btn { primary: true; text: "Sound hinzufügen"; clicked => { root.import-sounds(); } } }
+                    }
+                }
+                if root.show-songs: Rectangle {
+                    vertical-stretch: 1;
+                    clip: true;
+                    Flickable {
+                        content-height: root.songs.length * 48px;
+                        for s[i] in root.songs: Rectangle {
+                            y: i * 48px; height: 48px; width: parent.width;
+                            background: st.has-hover || sr.has-hover ? T.raised : transparent;
+                            Rectangle { y: parent.height - 1px; height: 1px; background: T.line; }
+                            Txt { x: 20px; width: parent.width - 170px; height: 100%; text: s.title; color: s.playing ? T.accent : T.text; font-size: 15px; }
+                            Txt { x: parent.width - 150px; width: 50px; height: 100%; text: s.time; color: T.dim; horizontal-alignment: right; }
+                            st := TouchArea { mouse-cursor: pointer; clicked => { root.play-song(s.id); } }
+                            if st.has-hover || sr.has-hover: Txt { x: parent.width - 90px; width: 72px; height: 100%; text: "entfernen"; horizontal-alignment: right; color: sr.has-hover ? T.danger : T.dim; }
+                            sr := TouchArea { x: parent.width - 94px; width: 94px; mouse-cursor: pointer; clicked => { root.remove-song(s.id); } }
+                        }
+                    }
+                    if root.songs.length == 0: Txt { width: 100%; height: 100%; horizontal-alignment: center; color: T.dim; text: "Geladene Links erscheinen hier und starten beim nächsten Mal sofort."; }
+                }
+            }
+            Rectangle { width: 1px; background: T.line; }
+            // rechte Spalte
+            Rectangle {
+                width: 248px;
+                clip: true;
+                if root.side == 0: VerticalLayout {
+                    padding: 22px; padding-top: 10px; alignment: start; spacing: 2px;
+                    Head { text: "Mischung"; }
+                    Fader { label: "Stimme"; lo: -18; hi: 12; unit: " dB"; sign: true; zero: "0 dB"; value: root.mix.mic; level: root.lv-voice; moved(v) => { root.level("mic", v); } }
+                    Fader { label: "Musik"; lo: -30; hi: 12; def: -2; unit: " dB"; sign: true; zero: "0 dB"; value: root.mix.music; level: root.lv-music; moved(v) => { root.level("music", v); } }
+                    Fader { label: "Sounds"; lo: -30; hi: 12; unit: " dB"; sign: true; zero: "0 dB"; value: root.mix.sounds; level: root.lv-sounds; moved(v) => { root.level("sounds", v); } }
+                    Fader { label: "Hall"; step: 0.01; scale: 100; unit: " %"; zero: "aus"; value: root.mix.reverb; moved(v) => { root.level("reverb", v); } }
+                    if root.mix.reverb > 0: Fader { label: "Raumgröße"; step: 0.01; scale: 100; unit: " %"; def: 0.5; value: root.mix.size; moved(v) => { root.level("size", v); } }
+                    Rectangle { height: 10px; }
+                    Head { text: "Im Kopfhörer"; }
+                    Fader { label: "Lautstärke"; lo: -30; hi: 6; unit: " dB"; sign: true; zero: "0 dB"; value: root.mix.monitor; moved(v) => { root.level("monitor", v); } }
+                    Switch { text: "Eigene Stimme hören"; on: root.mix.self-listen; toggled => { root.toggle("self"); } }
+                    Switch { text: "Beim Sprechen leiser"; on: root.mix.duck; toggled => { root.toggle("duck"); } }
+                }
+                if root.side == 1: VerticalLayout {
+                    padding: 22px; padding-top: 10px; alignment: start; spacing: 4px;
+                    Head { text: "Sound anpassen"; }
+                    Field { hint: "Name"; text: root.edit.name; accepted(t) => { root.rename-sound(root.edit.id, t); } left(t) => { root.rename-sound(root.edit.id, t); } }
+                    Field { hint: "Seite, z. B. Einsatz"; text: root.edit.page; accepted(t) => { root.page-sound(root.edit.id, t); } left(t) => { root.page-sound(root.edit.id, t); } }
+                    Rectangle { height: 6px; }
+                    Fader { label: "Lautstärke"; lo: -24; hi: 12; unit: " dB"; sign: true; zero: "0 dB"; value: root.edit.db; moved(v) => { root.db-sound(root.edit.id, v); } }
+                    KeyBtn { key: root.edit.key; waiting: root.capture == "sound"; available: root.hotkeys; set => { root.capture-key("sound"); } clear => { root.clear-key("sound"); } }
+                    Rectangle { height: 10px; }
+                    HorizontalLayout { alignment: start; Btn { framed: true; text: "Nur für mich vorhören"; clicked => { root.preview(root.edit.id); } } }
+                    HorizontalLayout { alignment: start; Btn { text: "Sound löschen"; danger: true; clicked => { root.side = 0; root.remove-sound(root.edit.id); } } }
+                    HorizontalLayout { alignment: start; Btn { text: "Zurück zur Mischung"; clicked => { root.side = 0; } } }
+                }
+                if root.side == 2: Flickable {
+                    content-height: vl.preferred-height;
+                    vl := VerticalLayout {
+                        width: 248px;
+                        padding: 22px; padding-top: 10px; alignment: start; spacing: 2px;
+                        Head { text: root.voice.builtin ? root.voice.name + " anpassen" : "Eigene Stimme"; }
+                        if !root.voice.builtin: Field { hint: "Name"; text: root.voice.name; accepted(t) => { root.rename-preset(t); } left(t) => { root.rename-preset(t); } }
+                        Fader { label: "Tonhöhe"; lo: -12; hi: 12; unit: " HT"; sign: true; zero: "normal"; value: root.voice.pitch; moved(v) => { root.param("pitch", v); } }
+                        Fader { label: "Klangfarbe"; lo: -8; hi: 8; sign: true; zero: "normal"; value: root.voice.formant; moved(v) => { root.param("formant", v); } }
+                        Fader { label: "Tiefen abschneiden"; lo: 0; hi: 1500; step: 10; unit: " Hz"; zero: "aus"; value: root.voice.low; moved(v) => { root.param("low", v); } }
+                        Fader { label: "Höhen abschneiden"; lo: 1200; hi: 12000; def: 12000; step: 100; unit: " Hz"; full: "aus"; value: root.voice.high; moved(v) => { root.param("high", v); } }
+                        Fader { label: "Verzerrung"; step: 0.01; scale: 100; unit: " %"; zero: "aus"; value: root.voice.drive; moved(v) => { root.param("drive", v); } }
+                        Fader { label: "Trichterklang"; step: 0.01; scale: 100; unit: " %"; zero: "aus"; value: root.voice.presence; moved(v) => { root.param("presence", v); } }
+                        Fader { label: "Verdichtung"; step: 0.01; scale: 100; unit: " %"; zero: "aus"; value: root.voice.compress; moved(v) => { root.param("compress", v); } }
+                        Fader { label: "Rauschen"; step: 0.01; scale: 100; unit: " %"; zero: "aus"; value: root.voice.noise; moved(v) => { root.param("noise", v); } }
+                        Fader { label: "Funkklick"; step: 0.01; scale: 100; unit: " %"; zero: "aus"; value: root.voice.squelch; moved(v) => { root.param("squelch", v); } }
+                        Fader { label: "Rotor"; step: 0.01; scale: 100; unit: " %"; zero: "aus"; value: root.voice.rotor; moved(v) => { root.param("rotor", v); } }
+                        Fader { label: "Lautstärke"; lo: -12; hi: 12; unit: " dB"; sign: true; zero: "0 dB"; value: root.voice.gain; moved(v) => { root.param("gain", v); } }
+                        KeyBtn { key: root.voice.key; waiting: root.capture == "preset"; available: root.hotkeys; set => { root.capture-key("preset"); } clear => { root.clear-key("preset"); } }
+                        Rectangle { height: 8px; }
+                        HorizontalLayout { alignment: start; Btn { framed: true; text: "Als neue Stimme sichern"; clicked => { root.voice-action("new"); } } }
+                        if root.voice.builtin: HorizontalLayout { alignment: start; Btn { text: "Zurücksetzen"; clicked => { root.voice-action("reset"); } } }
+                        if !root.voice.builtin: HorizontalLayout { alignment: start; Btn { text: "Stimme löschen"; danger: true; clicked => { root.voice-action("delete"); } } }
+                        HorizontalLayout { alignment: start; Btn { text: "Zurück zur Mischung"; clicked => { root.side = 0; } } }
+                    }
+                }
+            }
+        }
+
+        if root.show-setup: Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+            Flickable {
+            x: 0; y: 0; width: 100%; height: 100%;
+            content-height: sv.preferred-height;
+            sv := HorizontalLayout {
+                x: 0; y: 0;
+                width: root.width;
+                padding: 24px; padding-top: 22px; spacing: 44px;
+                VerticalLayout {
+                    alignment: start;
+                    width: (root.width - 92px) / 2;
+                    Step {
+                        title: "Virtuelles Mikrofon"; state: root.setup.cable != "" ? "verbunden" : "fehlt noch"; ok: root.setup.cable != "";
+                        info: "Das Soundboard spielt in VB-CABLE, FiveM nimmt von dort auf. VB-CABLE ist Donationware von VB-Audio, www.vb-cable.com. Wenn es dir hilft, freut sich VB-Audio über eine Spende. Nach der Installation den PC neu starten.";
+                        HorizontalLayout { alignment: start; spacing: 8px;
+                            Btn { framed: true; text: "www.vb-cable.com öffnen"; primary: root.setup.cable == ""; clicked => { root.action("vbcable"); } }
+                            Btn { framed: true; text: "Erneut prüfen"; clicked => { root.action("refresh"); } } }
+                    }
+                    Step {
+                        title: "Mikrofon"; state: root.setup.mic != "" ? "verbunden" : "nicht verbunden"; ok: root.setup.mic != "";
+                        info: "Sprich normal. Die Linie unten sollte sich deutlich bewegen.";
+                        DevList { items: root.mics; empty: "Kein Mikrofon gefunden"; pick(i) => { root.device("m", i); } }
+                        Rectangle { height: 8px; }
+                        Rectangle { height: 3px; background: T.line; Rectangle { x: 0; height: 3px; width: parent.width * min(1, root.lv-mic); background: T.accent; } }
+                        Rectangle { height: 6px; }
+                        Switch { text: "Lautstärke automatisch angleichen"; on: root.mix.auto; toggled => { root.toggle("auto"); } }
+                        Switch { text: "Hintergrundgeräusche stumm schalten"; on: root.mix.gate; toggled => { root.toggle("gate"); } }
+                        if root.mix.gate: Fader { label: "Schwelle"; lo: -70; hi: -25; def: -50; step: 1; unit: " dB"; value: root.mix.gate-db; moved(v) => { root.level("gate", v); } }
+                    }
+                    Step {
+                        title: "Kopfhörer"; state: root.setup.head != "" ? "verbunden" : "nicht verbunden"; ok: root.setup.head != "";
+                        info: "Hier hörst du Musik und Sounds. Keine Lautsprecher verwenden, sonst landet die Musik doppelt im Mikrofon.";
+                        DevList { items: root.heads; empty: "Kein Kopfhörer gefunden"; pick(i) => { root.device("h", i); } }
+                    }
+                }
+                VerticalLayout {
+                    alignment: start;
+                    width: (root.width - 92px) / 2;
+                    Step {
+                        title: "Takt-Ausgleich für Karaoke"; state: root.setup.sync; ok: root.setup.sync != "nicht gemessen";
+                        info: "Halte eine Kopfhörermuschel ans Mikrofon und starte die Messung. Danach liegt dein Gesang für die anderen genau auf der Musik.";
+                        HorizontalLayout { alignment: start; spacing: 8px;
+                            Btn { framed: true; text: root.setup.calibrating ? "Messung läuft …" : "Messen"; primary: root.setup.sync == "nicht gemessen"; enabled: !root.setup.calibrating; clicked => { root.action("calibrate"); } }
+                            if root.setup.sync != "nicht gemessen": Btn { framed: true; text: "Verwerfen"; clicked => { root.action("clear-sync"); } } }
+                    }
+                    Step {
+                        title: "Testaufnahme"; state: root.setup.recording ? "läuft" : root.setup.has-rec ? "fertig" : ""; ok: root.setup.has-rec;
+                        info: "Nimmt 8 Sekunden genau das auf, was die anderen hören, und spielt es nur dir vor.";
+                        HorizontalLayout { alignment: start; spacing: 8px;
+                            Btn { framed: true; text: root.setup.recording ? "Aufnahme läuft …" : "Aufnehmen"; enabled: !root.setup.recording; clicked => { root.action("record"); } }
+                            if root.setup.has-rec: Btn { framed: true; text: "Als WAV sichern"; clicked => { root.action("save-rec"); } } }
+                    }
+                    Step {
+                        title: "Links"; state: root.setup.tools ? "bereit" : "nicht installiert"; ok: root.setup.tools;
+                        info: "Lädt yt-dlp und QuickJS von GitHub, zusammen rund 26 MB, und prüft die Prüfsummen. Audio aus YouTube-Links zu laden verstößt in der Regel gegen deren Nutzungsbedingungen. Du entscheidest selbst, ob du die Komponente nutzt.";
+                        HorizontalLayout { alignment: start; Btn { framed: true; text: root.setup.tools ? "Aktualisieren" : "Link-Komponente laden"; enabled: !root.busy; clicked => { root.action("tools"); } } }
+                    }
+                    Step {
+                        title: "Im Spiel"; state: ""; info: "Wähle in FiveM als Mikrofon „CABLE Output“. Für Karaoke gibst du bei Servern mit pma-voice in der Konsole (F8) „setvoiceintent music“ ein, sofern der Server das erlaubt. Halte wie gewohnt die Sprechtaste.";
+                    }
+                    Step {
+                        title: "Tasten und Verhalten"; state: ""; info: "Tasten wirken auch, wenn FiveM im Vordergrund ist. Das Spiel sieht sie weiterhin, wähle also Tasten, die dort nicht belegt sind.";
+                        Txt { text: "Alles stoppen"; height: 24px; } KeyBtn { key: root.setup.key-stop; waiting: root.capture == "stop"; available: root.hotkeys; set => { root.capture-key("stop"); } clear => { root.clear-key("stop"); } }
+                        Txt { text: "Mikrofon stumm"; height: 24px; } KeyBtn { key: root.setup.key-mute; waiting: root.capture == "mute"; available: root.hotkeys; set => { root.capture-key("mute"); } clear => { root.clear-key("mute"); } }
+                        Txt { text: "Musik anhalten und fortsetzen"; height: 24px; } KeyBtn { key: root.setup.key-music; waiting: root.capture == "music"; available: root.hotkeys; set => { root.capture-key("music"); } clear => { root.clear-key("music"); } }
+                        Switch { text: "Beim Schließen im Infobereich weiterlaufen"; on: root.mix.tray; toggled => { root.toggle("tray"); } }
+                        Switch { text: "Helle Oberfläche"; on: root.mix.light; toggled => { root.toggle("light"); } }
+                    }
+                }
+            }
+            }
+        }
+
+        Rectangle { height: 1px; background: T.line; }
+        // Musik
+        Rectangle {
+            height: 100px;
+            background: T.raised;
+            Rectangle {
+                x: 0; y: 0; height: 14px; width: 100%;
+                Rectangle { x: 0; y: 0; height: 3px; width: parent.width * root.song-progress; background: T.accent; }
+                TouchArea { enabled: root.song-on; mouse-cursor: pointer; clicked => { root.seek(self.mouse-x / self.width); } }
+            }
+            HorizontalLayout {
+                y: 14px; height: 44px; padding-left: 24px; padding-right: 16px; spacing: 14px;
+                Txt { text: root.song-on ? root.song-title : "Keine Musik"; font-size: 17px; color: root.song-on ? T.text : T.faint; horizontal-stretch: 1; }
+                if root.song-on: Txt { text: root.song-pos + " / " + root.song-len; color: T.dim; min-width: 96px; horizontal-alignment: right; }
+                VerticalLayout { alignment: center; Btn { text: root.song-on && !root.song-paused ? "Pause" : "Abspielen"; enabled: root.song-on || root.songs.length > 0; primary: root.song-on && root.song-paused; clicked => { root.music("toggle"); } } }
+                if root.song-on: VerticalLayout { alignment: center; Btn { text: "Von vorn"; clicked => { root.seek(0); } } }
+                if root.song-on: VerticalLayout { alignment: center; Btn { text: "Beenden"; clicked => { root.music("stop"); } } }
+            }
+            HorizontalLayout {
+                y: 56px; height: 34px; padding-left: 24px; padding-right: 24px; spacing: 12px;
+                lf := Field { hint: "Link einfügen, zum Beispiel ein Karaoke-Video"; width: max(260px, parent.width * 0.42); accepted(t) => { root.link(t); lf.clear(); } }
+                Btn { text: root.busy ? "Lädt …" : "Laden"; width: self.min-width; enabled: !root.busy && lf.text != ""; clicked => { root.link(lf.text); lf.clear(); } }
+                Txt { text: root.setup.problem != "" ? root.setup.problem : root.message; color: root.setup.problem != "" ? T.danger : T.dim; font-size: 13px; horizontal-stretch: 1; horizontal-alignment: right; }
+            }
+        }
+    }
+}
+
+export component Tray inherits SystemTrayIcon {
+    in property <image> pic;
+    callback open;
+    callback quit;
+    icon: pic;
+    tooltip: "Soundboard";
+    clicked => { root.open(); }
+    Menu {
+        MenuItem { title: "Öffnen"; activated => { root.open(); } }
+        MenuItem { title: "Beenden"; activated => { root.quit(); } }
+    }
+}

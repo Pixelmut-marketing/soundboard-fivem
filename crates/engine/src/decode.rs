@@ -142,3 +142,14 @@ pub fn read_head(p: &Path, frames: usize) -> Result<Vec<i16>, Error> {
     f.take(frames as u64 * 4).read_to_end(&mut b)?;
     Ok(b.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect())
 }
+
+/// Mono-Aufnahme als WAV (48 kHz, 16 Bit) sichern.
+pub fn write_wav(p: &Path, data: &[f32]) -> io::Result<()> {
+    let mut w = BufWriter::new(File::create(p)?);
+    let n = data.len() as u32 * 2;
+    w.write_all(b"RIFF")?; w.write_all(&(36 + n).to_le_bytes())?; w.write_all(b"WAVEfmt ")?; w.write_all(&16u32.to_le_bytes())?;
+    w.write_all(&1u16.to_le_bytes())?; w.write_all(&1u16.to_le_bytes())?; w.write_all(&RATE.to_le_bytes())?; w.write_all(&(RATE * 2).to_le_bytes())?;
+    w.write_all(&2u16.to_le_bytes())?; w.write_all(&16u16.to_le_bytes())?; w.write_all(b"data")?; w.write_all(&n.to_le_bytes())?;
+    for v in data { w.write_all(&((v * 32767.0).round().clamp(-32768.0, 32767.0) as i16).to_le_bytes())?; }
+    w.flush()
+}

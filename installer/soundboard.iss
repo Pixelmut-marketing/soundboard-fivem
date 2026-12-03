@@ -1,0 +1,33 @@
+; Inno Setup. Installiert nur für den angemeldeten Nutzer, ohne Administratorrechte.
+#ifndef Version
+#define Version "0.1.0"
+#endif
+[Setup]
+AppId={{6C1C6A3E-6C0B-4B0E-9B55-0B6B4B6E5F11}
+AppName=Soundboard
+AppVersion={#Version}
+DefaultDirName={localappdata}\Programs\Soundboard
+DisableProgramGroupPage=yes
+DisableDirPage=auto
+PrivilegesRequired=lowest
+OutputDir=..\dist
+OutputBaseFilename=Soundboard-Setup-{#Version}
+SetupIconFile=..\crates\app\assets\icon.ico
+UninstallDisplayIcon={app}\soundboard.exe
+Compression=lzma2/ultra64
+SolidCompression=yes
+WizardStyle=modern
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+CloseApplications=yes
+[Languages]
+Name: "de"; MessagesFile: "compiler:Languages\German.isl"
+[Tasks]
+Name: "desktop"; Description: "Symbol auf dem Desktop anlegen"; Flags: unchecked
+[Files]
+Source: "..\target\release\soundboard.exe"; DestDir: "{app}"; Flags: ignoreversion
+[Icons]
+Name: "{autoprograms}\Soundboard"; Filename: "{app}\soundboard.exe"
+Name: "{autodesktop}\Soundboard"; Filename: "{app}\soundboard.exe"; Tasks: desktop
+[Run]
+Filename: "{app}\soundboard.exe"; Description: "Soundboard starten"; Flags: nowait postinstall skipifsilent

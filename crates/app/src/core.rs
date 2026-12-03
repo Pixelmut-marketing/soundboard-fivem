@@ -1,0 +1,452 @@
+//! Steuerung: verbindet Oberfläche, Tasten, Geräte und Mischer. Läuft in einem eigenen Thread,
+//! der bis auf eine kurze Prüfung pro Sekunde schläft.
+use crate::{audio, config::*, hotkeys, links};
+use engine::{RATE, calib::{CalibError, Calibration}, decode, fx::VoiceParams, mixer::{Cmd, Event, Handle, Meters, Mixer, Recording, mixer}, stream::{HEAD_FRAMES, Status, Streamer}};
+use std::{collections::HashMap, path::PathBuf, sync::{Arc, Mutex, atomic::Ordering::*, mpsc}, time::{Duration, Instant}};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Target { Sound(u32), Preset(usize), Stop, Mute, Music }
+#[derive(Clone, Copy, Debug)]
+pub enum Level { Mic, Music, Sounds, Monitor, Reverb, ReverbSize, Gate }
+#[derive(Clone, Copy, Debug)]
+pub enum Toggle { SelfListen, Gate, AutoLevel, Duck, Light, CloseToTray }
+#[derive(Clone, Copy, Debug)]
+pub enum Param { Pitch, Formant, LowCut, HighCut, Drive, Presence, Noise, Squelch, Rotor, Compress, Gain }
+
+pub enum Msg {
+    Key(Key), Capture(Option<Target>), ClearKey(Target),
+    Play(u32), Preview(u32), StopAll, Mute,
+    Import(Vec<PathBuf>), Imported(String, Result<(u32, f32), String>), Rename(u32, String), Page(u32, String), SoundDb(u32, f32), Remove(u32),
+    Link(String), LinkDone(String, Result<(u32, String, f32), String>), InstallTools, ToolsDone(Result<(), String>), Status(String),
+    PlaySong(u32), RemoveSong(u32), MusicToggle, MusicStop, Seek(f32),
+    Level(Level, f32), Toggle(Toggle), Preset(usize), Param(Param, f32), ResetPreset(usize), NewPreset, RenamePreset(usize, String), DeletePreset(usize),
+    Device(char, String), Refresh, Calibrate, CalibDone(Result<f32, CalibError>), ClearSync, Record, SaveRecording(PathBuf), SetupDone,
+    Quit,
+}
+
+pub struct Playing { pub sound: u32, pub frames: u64, pub status: Arc<Status>, voice: u32 }
+pub struct Music { pub song: u32, pub frames: u64, pub status: Arc<Status>, pub paused: bool, voice: u32 }
+/// Was die Oberfläche laufend abliest, ohne den Kern zu wecken.
+pub struct Live { pub meters: Arc<Meters>, pub playing: Mutex<Vec<Playing>>, pub music: Mutex<Option<Music>> }
+
+#[derive(Clone)]
+pub struct View {
+    pub cfg: Config, pub devices: audio::Devices, pub running: audio::Running, pub muted: bool, pub capture: Option<Target>,
+    pub message: String, pub busy: bool, pub tools: bool, pub calibrating: bool, pub recording: bool, pub has_recording: bool, pub music: Option<(u32, bool)>,
+}
+
+pub struct Core {
+    paths: Paths, with_audio: bool, cfg: Config, h: Handle, mixer: Arc<Mutex<Mixer>>, io: Option<audio::Io>, streamer: Streamer,
+    heads: HashMap<u32, Arc<[i16]>>, live: Arc<Live>, voice: u32, muted: bool, capture: Option<Target>,
+    devices: audio::Devices, message: String, jobs: u32, installing: bool, calibrating: bool, recording: bool, last_rec: Option<Vec<f32>>,
+    tx: mpsc::Sender<Msg>, on_view: Box<dyn Fn(View) + Send>, dirty: bool, unsaved: Option<Instant>, retry: Instant, calib_since: Instant,
+}
+
+/// Startet den Kern. `on_view` wird bei jeder Änderung mit dem neuen Stand aufgerufen.
+pub fn start(paths: Paths, with_audio: bool, on_view: impl Fn(View) + Send + 'static) -> (mpsc::Sender<Msg>, Arc<Live>) {
+    let (tx, rx) = mpsc::channel();
+    let (m, h) = mixer();
+    let live = Arc::new(Live { meters: h.meters.clone(), playing: Mutex::default(), music: Mutex::default() });
+    let cfg = Config::load(&paths);
+    let t2 = tx.clone();
+    hotkeys::listen(move |k| { let _ = t2.send(Msg::Key(k)); });
+    let (t2, l2) = (tx.clone(), live.clone());
+    std::thread::Builder::new().name("core".into()).spawn(move || {
+        let mut c = Core { paths, with_audio, cfg, h, mixer: Arc::new(Mutex::new(m)), io: None, streamer: Streamer::start(), heads: HashMap::new(), live: l2, voice: 1, muted: false, capture: None,
+            devices: Default::default(), message: String::new(), jobs: 0, installing: false, calibrating: false, recording: false, last_rec: None, tx: t2, on_view: Box::new(on_view),
+            dirty: true, unsaved: None, retry: Instant::now(), calib_since: Instant::now() };
+        c.boot();
+        c.run(rx);
+    }).expect("Thread");
+    (tx, live)
+}
+
+fn low_priority() {
+    #[cfg(windows)]
+    unsafe { use windows_sys::Win32::System::Threading::*; SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST); }
+}
+
+impl Core {
+    fn boot(&mut self) {
+        let ids: Vec<u32> = self.cfg.sounds.iter().map(|s| s.id).collect();
+        for id in ids { self.load_head(id); }
+        // Einträge ohne Datei entfernen
+        let p = self.paths.clone();
+        self.cfg.sounds.retain(|s| p.sound(s.id).is_file());
+        self.cfg.songs.retain(|s| p.song(s.id).is_file());
+        self.cfg.preset = self.cfg.preset.min(self.cfg.presets.len() - 1);
+        if self.with_audio { self.devices = audio::devices(); }
+        self.restart();
+        self.apply();
+        let pr = self.params();
+        self.send(Cmd::Preset(pr));
+    }
+    fn load_head(&mut self, id: u32) {
+        if let Ok(h) = decode::read_head(&self.paths.sound(id), HEAD_FRAMES) { self.heads.insert(id, h.into()); }
+    }
+    fn restart(&mut self) {
+        self.io = None; // erst freigeben, dann neu öffnen
+        if !self.with_audio { return }
+        self.io = Some(audio::start(self.mixer.clone(), &self.cfg.mic, &self.cfg.headphones, &self.cfg.cable));
+        self.retry = Instant::now();
+        self.dirty = true;
+    }
+    fn send(&mut self, c: Cmd) {
+        // Ohne laufendes Gerät liest niemand: Kommandos verwerfen, Zustand wird beim Start neu gesetzt
+        let _ = self.h.cmd.push(c);
+    }
+    /// Läuft ein Gerät, das den Mischer antreibt?
+    fn running(&self) -> bool { self.io.as_ref().is_some_and(|i| i.running.cable.is_some() || i.running.headphones.is_some()) }
+    fn params(&self) -> VoiceParams { self.cfg.presets[self.cfg.preset].params() }
+    fn apply(&mut self) { let s = self.cfg.settings(self.muted); self.send(Cmd::Settings(s)); }
+    fn changed(&mut self) { self.dirty = true; self.unsaved.get_or_insert_with(Instant::now); }
+    fn say(&mut self, m: impl Into<String>) { self.message = m.into(); self.dirty = true; }
+
+    fn run(&mut self, rx: mpsc::Receiver<Msg>) {
+        loop {
+            let busy = !self.live.playing.lock().unwrap().is_empty() || self.live.music.lock().unwrap().is_some() || self.calibrating || self.recording;
+            let wait = if self.dirty { Duration::ZERO } else if busy { Duration::from_millis(150) } else { Duration::from_millis(1000) };
+            match rx.recv_timeout(wait) {
+                Ok(Msg::Quit) => { let _ = self.cfg.save(&self.paths); self.io = None; return }
+                Ok(m) => { self.handle(m); while let Ok(m) = rx.try_recv() { if matches!(m, Msg::Quit) { let _ = self.cfg.save(&self.paths); self.io = None; return } self.handle(m) } }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+            self.events();
+            if self.io.as_ref().is_some_and(|i| i.broken.load(Acquire)) && self.retry.elapsed() > Duration::from_secs(2) {
+                self.devices = audio::devices();
+                self.restart();
+                self.apply();
+            }
+            if self.calibrating && self.calib_since.elapsed() > Duration::from_secs(8) { self.calibrating = false; self.say("Messung abgebrochen: kein Ton vom Audiogerät."); }
+            if self.unsaved.is_some_and(|t| t.elapsed() > Duration::from_millis(800)) {
+                self.unsaved = None;
+                if let Err(e) = self.cfg.save(&self.paths) { self.say(format!("Einstellungen konnten nicht gespeichert werden: {e}")); }
+            }
+            if self.dirty { self.dirty = false; self.publish(); }
+        }
+    }
+
+    fn publish(&self) {
+        (self.on_view)(View {
+            cfg: self.cfg.clone(), devices: self.devices.clone(), running: self.io.as_ref().map(|i| i.running.clone()).unwrap_or_default(), muted: self.muted, capture: self.capture,
+            message: self.message.clone(), busy: self.jobs > 0 || self.installing, tools: links::ready(&self.paths), calibrating: self.calibrating, recording: self.recording,
+            has_recording: self.last_rec.is_some(), music: self.live.music.lock().unwrap().as_ref().map(|m| (m.song, m.paused)),
+        });
+    }
+
+    fn events(&mut self) {
+        while let Ok(e) = self.h.events.pop() {
+            match e {
+                Event::Free(v) => {
+                    self.live.playing.lock().unwrap().retain(|p| p.voice != v.id);
+                    let mut m = self.live.music.lock().unwrap();
+                    if m.as_ref().is_some_and(|m| m.voice == v.id) { *m = None; self.dirty = true; }
+                }
+                Event::Calibrated(c) => {
+                    let tx = self.tx.clone();
+                    std::thread::spawn(move || { low_priority(); let _ = tx.send(Msg::CalibDone(c.analyse())); });
+                }
+                Event::Recorded(r) => {
+                    self.recording = false;
+                    let p = self.paths.tmp().join("test.wav");
+                    let c = self.paths.tmp().join("test.sbc");
+                    self.last_rec = Some(r.data);
+                    let ok = decode::write_wav(&p, self.last_rec.as_ref().unwrap()).is_ok() && decode::import(&p, &c).is_ok();
+                    if ok { if let Some(v) = self.open(&c, None, 0, 1.0, 0.0) { self.send(Cmd::Preview(v)); } }
+                    self.say("Testaufnahme wird jetzt nur in deinem Kopfhörer abgespielt.");
+                }
+            }
+        }
+    }
+
+    fn open(&mut self, p: &std::path::Path, head: Option<Arc<[i16]>>, from: u64, gain: f32, db: f32) -> Option<Box<engine::stream::Voice>> {
+        self.voice += 1;
+        match self.streamer.open(self.voice, p, head, from, gain, db) {
+            Ok(v) => Some(v),
+            Err(e) => { self.say(format!("Datei lässt sich nicht öffnen: {e}")); None }
+        }
+    }
+
+    fn play_sound(&mut self, id: u32, preview: bool) {
+        if !self.running() { self.say("Kein Audiogerät aktiv. Bitte unter Einrichten prüfen."); return }
+        let Some(s) = self.cfg.sounds.iter().find(|s| s.id == id) else { return };
+        let (db, path) = (s.db, self.paths.sound(id));
+        let Ok(info) = decode::read_info(&path) else { self.say("Die Sounddatei fehlt oder ist beschädigt."); return };
+        let head = self.heads.get(&id).cloned();
+        if let Some(v) = self.open(&path, head, 0, info.gain(), db) {
+            if !preview { self.live.playing.lock().unwrap().push(Playing { sound: id, frames: info.frames, status: v.status.clone(), voice: v.id }); }
+            self.send(if preview { Cmd::Preview(v) } else { Cmd::PlaySound(v) });
+        }
+    }
+
+    fn play_song(&mut self, id: u32, from: u64) {
+        if !self.running() { self.say("Kein Audiogerät aktiv. Bitte unter Einrichten prüfen."); return }
+        let path = self.paths.song(id);
+        let Ok(info) = decode::read_info(&path) else { self.say("Der Titel fehlt oder ist beschädigt."); return };
+        if let Some(v) = self.open(&path, None, from.min(info.frames.saturating_sub(1)), info.gain(), 0.0) {
+            *self.live.music.lock().unwrap() = Some(Music { song: id, frames: info.frames, status: v.status.clone(), paused: false, voice: v.id });
+            self.send(Cmd::PlayMusic(v));
+            self.dirty = true;
+        }
+    }
+    fn music_toggle(&mut self) {
+        let p = { let mut m = self.live.music.lock().unwrap(); m.as_mut().map(|m| { m.paused = !m.paused; m.paused }) };
+        match p {
+            Some(p) => self.send(Cmd::PauseMusic(p)),
+            None => if let Some(s) = self.cfg.songs.first() { let id = s.id; self.play_song(id, 0) },
+        }
+        self.dirty = true;
+    }
+
+    fn key_slot(&mut self, t: Target) -> Option<&mut Option<Key>> {
+        match t {
+            Target::Sound(id) => self.cfg.sounds.iter_mut().find(|s| s.id == id).map(|s| &mut s.key),
+            Target::Preset(i) => self.cfg.presets.get_mut(i).map(|p| &mut p.key),
+            Target::Stop => Some(&mut self.cfg.key_stop), Target::Mute => Some(&mut self.cfg.key_mute), Target::Music => Some(&mut self.cfg.key_music),
+        }
+    }
+    fn key(&mut self, k: Key) {
+        if let Some(t) = self.capture.take() {
+            self.dirty = true;
+            if k.vk == 0x1B { return } // Esc bricht ab
+            // Eine Taste gehört immer nur zu einer Funktion
+            let c = &mut self.cfg;
+            for s in c.sounds.iter_mut().map(|s| &mut s.key).chain(c.presets.iter_mut().map(|p| &mut p.key)).chain([&mut c.key_stop, &mut c.key_mute, &mut c.key_music]) { if *s == Some(k) { *s = None } }
+            if let Some(s) = self.key_slot(t) { *s = Some(k) }
+            self.changed();
+            return;
+        }
+        let k = Some(k);
+        if self.cfg.key_stop == k { self.handle(Msg::StopAll) }
+        else if self.cfg.key_mute == k { self.handle(Msg::Mute) }
+        else if self.cfg.key_music == k { self.music_toggle() }
+        else if let Some(i) = self.cfg.presets.iter().position(|p| p.key == k) { self.handle(Msg::Preset(i)) }
+        else if let Some(id) = self.cfg.sounds.iter().find(|s| s.key == k).map(|s| s.id) { self.play_sound(id, false) }
+    }
+
+    fn handle(&mut self, m: Msg) {
+        match m {
+            Msg::Key(k) => self.key(k),
+            Msg::Capture(t) => { self.capture = t; self.dirty = true }
+            Msg::ClearKey(t) => { if let Some(s) = self.key_slot(t) { *s = None } self.changed() }
+            Msg::Play(id) => self.play_sound(id, false),
+            Msg::Preview(id) => self.play_sound(id, true),
+            Msg::StopAll => { self.send(Cmd::StopAll); *self.live.music.lock().unwrap() = None; self.dirty = true }
+            Msg::Mute => { self.muted = !self.muted; self.apply(); self.dirty = true }
+            Msg::Import(files) => {
+                // Nacheinander in einem Thread, damit ein großer Import FiveM nicht ausbremst
+                let jobs: Vec<(PathBuf, u32, String)> = files.into_iter().map(|f| { let n = stem(&f); (f, self.cfg.new_id(), n) }).collect();
+                self.jobs += jobs.len() as u32;
+                self.say(if jobs.len() == 1 { format!("Importiere {} …", jobs[0].2) } else { format!("Importiere {} Sounds …", jobs.len()) });
+                let (p, tx) = (self.paths.clone(), self.tx.clone());
+                std::thread::spawn(move || {
+                    low_priority();
+                    for (f, id, name) in jobs {
+                        let r = decode::import(&f, &p.sound(id)).map(|i| (id, i.seconds())).map_err(|e| e.to_string());
+                        let _ = tx.send(Msg::Imported(name, r));
+                    }
+                });
+            }
+            Msg::Imported(name, r) => {
+                self.jobs -= 1;
+                match r {
+                    Ok((id, seconds)) => { self.load_head(id); self.cfg.sounds.push(Sound { id, name: name.clone(), page: String::new(), db: 0.0, key: None, seconds }); self.say(format!("{name} ist bereit.")); self.changed() }
+                    Err(e) => self.say(format!("{name}: {e}")),
+                }
+            }
+            Msg::Rename(id, n) => { if let Some(s) = self.cfg.sounds.iter_mut().find(|s| s.id == id) { s.name = n.trim().to_string() } self.changed() }
+            Msg::Page(id, n) => { if let Some(s) = self.cfg.sounds.iter_mut().find(|s| s.id == id) { s.page = n.trim().to_string() } self.changed() }
+            Msg::SoundDb(id, db) => {
+                if let Some(s) = self.cfg.sounds.iter_mut().find(|s| s.id == id) { s.db = db.clamp(-24.0, 12.0) }
+                let v: Vec<u32> = self.live.playing.lock().unwrap().iter().filter(|p| p.sound == id).map(|p| p.voice).collect();
+                for v in v { self.send(Cmd::SoundGain(v, db)) }
+                self.changed()
+            }
+            Msg::Remove(id) => {
+                let v: Vec<u32> = self.live.playing.lock().unwrap().iter().filter(|p| p.sound == id).map(|p| p.voice).collect();
+                for v in v { self.send(Cmd::StopSound(v)) }
+                self.cfg.sounds.retain(|s| s.id != id);
+                self.heads.remove(&id);
+                let _ = std::fs::remove_file(self.paths.sound(id));
+                self.changed()
+            }
+            Msg::Link(u) => {
+                if links::valid_url(&u).is_none() { self.say("Bitte einen vollständigen Link einfügen, der mit https:// beginnt."); return }
+                if !links::ready(&self.paths) { self.say("Für Links fehlt noch die Link-Komponente. Du findest sie unter Einrichten."); return }
+                // Schon geladen: sofort spielen
+                if let Some(id) = self.cfg.songs.iter().find(|s| s.source == u.trim()).map(|s| s.id) { self.play_song(id, 0); return }
+                let id = self.cfg.new_id();
+                let (p, tx) = (self.paths.clone(), self.tx.clone());
+                self.jobs += 1;
+                self.say("Lade Audio aus dem Link …");
+                std::thread::spawn(move || {
+                    low_priority();
+                    let r = links::load(&p, &u, id).and_then(|l| {
+                        let r = decode::import(&l.file, &p.song(id)).map(|i| (id, l.title, i.seconds())).map_err(|e| e.to_string());
+                        let _ = std::fs::remove_file(&l.file);
+                        r
+                    });
+                    let _ = tx.send(Msg::LinkDone(u.trim().to_string(), r));
+                });
+            }
+            Msg::LinkDone(source, r) => {
+                self.jobs -= 1;
+                match r {
+                    Ok((id, title, seconds)) => {
+                        self.cfg.songs.insert(0, Song { id, title: title.clone(), source, seconds });
+                        // Speicherplatz begrenzen: die 20 letzten Titel bleiben
+                        while self.cfg.songs.len() > 20 { if let Some(s) = self.cfg.songs.pop() { let _ = std::fs::remove_file(self.paths.song(s.id)); } }
+                        self.say(format!("{title} ist geladen."));
+                        self.changed()
+                    }
+                    Err(e) => self.say(e),
+                }
+            }
+            Msg::InstallTools => if !self.installing {
+                self.installing = true;
+                let (p, tx) = (self.paths.clone(), self.tx.clone());
+                std::thread::spawn(move || { low_priority(); let t = tx.clone(); let r = links::install(&p, move |s| { let _ = t.send(Msg::Status(s.into())); }); let _ = tx.send(Msg::ToolsDone(r)); });
+                self.say("Link-Komponente wird geladen …")
+            },
+            Msg::ToolsDone(r) => { self.installing = false; match r { Ok(()) => self.say("Link-Komponente ist bereit."), Err(e) => self.say(e) } }
+            Msg::Status(s) => self.say(s),
+            Msg::PlaySong(id) => self.play_song(id, 0),
+            Msg::RemoveSong(id) => {
+                if self.live.music.lock().unwrap().as_ref().is_some_and(|m| m.song == id) { self.handle(Msg::MusicStop) }
+                self.cfg.songs.retain(|s| s.id != id);
+                let _ = std::fs::remove_file(self.paths.song(id));
+                self.changed()
+            }
+            Msg::MusicToggle => self.music_toggle(),
+            Msg::MusicStop => { self.send(Cmd::StopMusic); *self.live.music.lock().unwrap() = None; self.dirty = true }
+            Msg::Seek(t) => {
+                let c = self.live.music.lock().unwrap().as_ref().map(|m| (m.song, (m.frames as f32 * t.clamp(0.0, 1.0)) as u64));
+                if let Some((s, f)) = c { self.play_song(s, f) }
+            }
+            Msg::Level(l, v) => {
+                let c = &mut self.cfg;
+                match l { Level::Mic => c.mic_db = v, Level::Music => c.music_db = v, Level::Sounds => c.sounds_db = v, Level::Monitor => c.monitor_db = v, Level::Reverb => c.reverb = v, Level::ReverbSize => c.reverb_size = v, Level::Gate => c.gate_db = v }
+                self.apply(); self.changed()
+            }
+            Msg::Toggle(t) => {
+                let c = &mut self.cfg;
+                let b = match t { Toggle::SelfListen => &mut c.self_listen, Toggle::Gate => &mut c.gate, Toggle::AutoLevel => &mut c.auto_level, Toggle::Duck => &mut c.duck, Toggle::Light => &mut c.light, Toggle::CloseToTray => &mut c.close_to_tray };
+                *b = !*b;
+                self.apply(); self.changed()
+            }
+            Msg::Preset(i) => if i < self.cfg.presets.len() { self.cfg.preset = i; let p = self.params(); self.send(Cmd::Preset(p)); self.changed() },
+            Msg::Param(p, v) => {
+                let i = self.cfg.preset;
+                let s = &mut self.cfg.presets[i];
+                *match p { Param::Pitch => &mut s.pitch, Param::Formant => &mut s.formant, Param::LowCut => &mut s.low_cut, Param::HighCut => &mut s.high_cut, Param::Drive => &mut s.drive, Param::Presence => &mut s.presence,
+                    Param::Noise => &mut s.noise, Param::Squelch => &mut s.squelch, Param::Rotor => &mut s.rotor, Param::Compress => &mut s.compress, Param::Gain => &mut s.gain_db } = v;
+                let p = self.params();
+                self.send(Cmd::Tweak(p)); self.changed()
+            }
+            Msg::ResetPreset(i) => {
+                if let Some(b) = self.cfg.presets.get(i).and_then(|p| p.builtin) {
+                    if let Some(d) = Preset::builtins().into_iter().nth(b as usize) { let key = self.cfg.presets[i].key; self.cfg.presets[i] = Preset { key, ..d } }
+                    if i == self.cfg.preset { let p = self.params(); self.send(Cmd::Preset(p)) }
+                    self.changed()
+                }
+            }
+            Msg::NewPreset => {
+                let mut p = self.cfg.presets[self.cfg.preset].clone();
+                p.builtin = None; p.key = None; p.name = format!("{} 2", p.name);
+                self.cfg.presets.push(p);
+                self.cfg.preset = self.cfg.presets.len() - 1;
+                self.changed()
+            }
+            Msg::RenamePreset(i, n) => { if let Some(p) = self.cfg.presets.get_mut(i) { if !n.trim().is_empty() { p.name = n.trim().into() } } self.changed() }
+            Msg::DeletePreset(i) => if self.cfg.presets.get(i).is_some_and(|p| p.builtin.is_none()) {
+                self.cfg.presets.remove(i);
+                if self.cfg.preset >= i { self.cfg.preset = self.cfg.preset.saturating_sub(1); let p = self.params(); self.send(Cmd::Preset(p)) }
+                self.changed()
+            },
+            Msg::Device(k, id) => {
+                let v = (!id.is_empty()).then_some(id);
+                match k { 'm' => self.cfg.mic = v, 'h' => self.cfg.headphones = v, _ => self.cfg.cable = v }
+                // Anderes Gerät, andere Laufzeit: Messung gilt nicht mehr
+                if k != 'c' { self.cfg.sync = None }
+                self.restart(); self.apply(); self.changed()
+            }
+            Msg::Refresh => {
+                if !self.with_audio { return }
+                let d = audio::devices();
+                let cable_new = d.cable != self.devices.cable;
+                if d != self.devices { self.devices = d; self.dirty = true }
+                if cable_new { self.restart(); self.apply() }
+            }
+            Msg::Calibrate => if !self.calibrating && self.io.as_ref().is_some_and(|i| i.running.mic.is_some() && i.running.headphones.is_some()) {
+                self.handle(Msg::StopAll);
+                self.calibrating = true;
+                self.calib_since = Instant::now();
+                self.send(Cmd::Calibrate(Box::new(Calibration::new())));
+                self.say("Halte eine Kopfhörermuschel ans Mikrofon. Die Messung dauert vier Sekunden.")
+            } else { self.say("Für die Messung müssen Mikrofon und Kopfhörer laufen.") },
+            Msg::CalibDone(r) => {
+                self.calibrating = false;
+                match r {
+                    Ok(d) => { self.cfg.sync = Some(d); self.apply(); self.say(format!("Gemessen: {:.0} ms. Musik und Gesang liegen jetzt übereinander.", d / RATE as f32 * 1000.0)) }
+                    Err(CalibError::TooQuiet) => self.say("Das Testsignal kam nicht am Mikrofon an. Kopfhörer näher ans Mikrofon halten oder lauter stellen."),
+                    Err(CalibError::Unstable) => self.say("Die Messung schwankt zu stark. Bitte ruhig halten und wiederholen."),
+                }
+                self.changed()
+            }
+            Msg::ClearSync => { self.cfg.sync = None; self.apply(); self.changed() }
+            Msg::Record => if !self.recording { self.recording = true; self.send(Cmd::Record(Box::new(Recording::new(8.0)))); self.say("Aufnahme läuft, 8 Sekunden. Sprich und spiele Musik oder Sounds ab.") },
+            Msg::SaveRecording(p) => if let Some(r) = &self.last_rec { let m = match decode::write_wav(&p, r) { Ok(()) => format!("Gespeichert: {}", p.display()), Err(e) => format!("Speichern fehlgeschlagen: {e}") }; self.say(m) },
+            Msg::SetupDone => { self.cfg.setup_done = true; self.changed() }
+            Msg::Quit => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Kompletter Ablauf ohne echtes Gerät: Import, Tastenbelegung, Wechsel, Speichern.
+    #[test]
+    fn ablauf() {
+        let root = std::env::temp_dir().join(format!("sbcore{}", std::process::id()));
+        let paths = { std::fs::create_dir_all(&root).unwrap(); for d in ["sounds", "songs", "tools", "tmp"] { std::fs::create_dir_all(root.join(d)).unwrap() } Paths { root: root.clone() } };
+        let wav = root.join("Hupe.wav");
+        let data: Vec<f32> = (0..48_000).map(|i| 0.3 * (i as f32 * 0.06).sin()).collect();
+        decode::write_wav(&wav, &data).unwrap();
+        let (vt, vr) = mpsc::channel();
+        let (tx, live) = start(paths.clone(), false, move |v| { let _ = vt.send(v); });
+        let wait = |f: &dyn Fn(&View) -> bool| { let t = Instant::now(); loop { if let Ok(v) = vr.recv_timeout(Duration::from_secs(5)) { if f(&v) { return v } } assert!(t.elapsed() < Duration::from_secs(8), "Zeit überschritten") } };
+        tx.send(Msg::Import(vec![wav, root.join("fehlt.mp3")])).unwrap();
+        let v = wait(&|v| v.cfg.sounds.len() == 1 && !v.busy);
+        let id = v.cfg.sounds[0].id;
+        assert_eq!(v.cfg.sounds[0].name, "Hupe");
+        let f1 = Key { vk: 0x70, ..Default::default() };
+        tx.send(Msg::Capture(Some(Target::Sound(id)))).unwrap();
+        tx.send(Msg::Key(f1)).unwrap();
+        wait(&|v| v.cfg.sounds[0].key == Some(f1) && v.capture.is_none());
+        // Taste wandert zur neuen Funktion
+        tx.send(Msg::Capture(Some(Target::Stop))).unwrap();
+        tx.send(Msg::Key(f1)).unwrap();
+        wait(&|v| v.cfg.key_stop == Some(f1) && v.cfg.sounds[0].key.is_none());
+        tx.send(Msg::Preset(1)).unwrap();
+        wait(&|v| v.cfg.preset == 1);
+        tx.send(Msg::Link("kein link".into())).unwrap();
+        wait(&|v| v.message.contains("https://"));
+        tx.send(Msg::Mute).unwrap();
+        wait(&|v| v.muted);
+        // Ohne Gerät: klare Meldung statt hängender Wiedergabe
+        tx.send(Msg::Play(id)).unwrap();
+        wait(&|v| v.message.contains("Kein Audiogerät"));
+        assert!(live.playing.lock().unwrap().is_empty());
+        tx.send(Msg::Quit).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        let c = Config::load(&paths);
+        assert_eq!((c.preset, c.key_stop, c.sounds.len()), (1, Some(f1), 1));
+        // Beschädigte Einstellungen werden aufgehoben
+        std::fs::write(paths.config(), "{kaputt").unwrap();
+        assert_eq!(Config::load(&paths).sounds.len(), 0);
+        assert!(paths.config().with_extension("defekt.json").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

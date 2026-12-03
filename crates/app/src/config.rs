@@ -1,0 +1,113 @@
+//! Einstellungen und Bibliothek. Alles lokal, eine JSON-Datei.
+use engine::{fx::VoiceParams, mixer::Settings};
+use serde::{Deserialize, Serialize};
+use std::{fs, io, path::{Path, PathBuf}};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub struct Key { pub vk: u16, #[serde(default)] pub ctrl: bool, #[serde(default)] pub alt: bool, #[serde(default)] pub shift: bool }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Sound { pub id: u32, pub name: String, #[serde(default)] pub page: String, #[serde(default)] pub db: f32, #[serde(default)] pub key: Option<Key>,
+    #[serde(default)] pub seconds: f32 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Song { pub id: u32, pub title: String, #[serde(default)] pub source: String, pub seconds: f32 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preset { pub name: String, pub key: Option<Key>, pub pitch: f32, pub formant: f32, pub low_cut: f32, pub high_cut: f32, pub drive: f32,
+    pub presence: f32, pub noise: f32, pub squelch: f32, pub rotor: f32, pub compress: f32, pub gain_db: f32,
+    /// Mitgeliefert: lässt sich anpassen und zurücksetzen, aber nicht löschen
+    pub builtin: Option<u8> }
+impl Default for Preset { fn default() -> Self { Self::from("", VoiceParams::CLEAN) } }
+impl Preset {
+    pub fn from(name: &str, p: VoiceParams) -> Self {
+        Self { name: name.into(), key: None, pitch: p.pitch, formant: p.formant, low_cut: p.low_cut, high_cut: p.high_cut, drive: p.drive, presence: p.presence,
+               noise: p.noise, squelch: p.squelch, rotor: p.rotor, compress: p.compress, gain_db: p.gain_db, builtin: None }
+    }
+    pub fn params(&self) -> VoiceParams {
+        let c = |v: f32, a: f32, b: f32| if v.is_finite() { v.clamp(a, b) } else { a.max(0.0) };
+        VoiceParams { pitch: c(self.pitch, -12.0, 12.0), formant: c(self.formant, -8.0, 8.0), low_cut: c(self.low_cut, 0.0, 2000.0),
+            high_cut: if self.high_cut <= 0.0 { 0.0 } else { c(self.high_cut, 1200.0, 16000.0) }, drive: c(self.drive, 0.0, 1.0), presence: c(self.presence, 0.0, 1.0),
+            noise: c(self.noise, 0.0, 1.0), squelch: c(self.squelch, 0.0, 1.0), rotor: c(self.rotor, 0.0, 1.0), compress: c(self.compress, 0.0, 1.0), gain_db: c(self.gain_db, -12.0, 12.0) }
+    }
+    pub fn builtins() -> Vec<Self> {
+        [("Klar", VoiceParams::CLEAN), ("Krimi", VoiceParams::CRIME), ("Heller", VoiceParams::BRIGHT), ("Dunkler", VoiceParams::DARK),
+         ("Megafon", VoiceParams::MEGAPHONE), ("Funkgerät", VoiceParams::RADIO), ("Helikopter", VoiceParams::HELI)]
+            .into_iter().enumerate().map(|(i, (n, p))| Self { builtin: Some(i as u8), ..Self::from(n, p) }).collect()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub mic: Option<String>, pub headphones: Option<String>, pub cable: Option<String>,
+    pub mic_db: f32, pub music_db: f32, pub sounds_db: f32, pub monitor_db: f32,
+    pub self_listen: bool, pub gate: bool, pub gate_db: f32, pub auto_level: bool,
+    pub reverb: f32, pub reverb_size: f32, pub duck: bool,
+    /// Gemessener Takt-Ausgleich in Samples, None = noch nicht gemessen
+    pub sync: Option<f32>,
+    pub sounds: Vec<Sound>, pub songs: Vec<Song>, pub presets: Vec<Preset>,
+    pub key_stop: Option<Key>, pub key_mute: Option<Key>, pub key_music: Option<Key>,
+    pub preset: usize, pub light: bool, pub setup_done: bool, pub close_to_tray: bool, pub next_id: u32,
+}
+impl Default for Config {
+    fn default() -> Self {
+        let s = Settings::default();
+        Self { mic: None, headphones: None, cable: None, mic_db: s.mic_db, music_db: s.music_db, sounds_db: s.sounds_db, monitor_db: s.monitor_db,
+            self_listen: false, gate: true, gate_db: s.gate_db, auto_level: true, reverb: 0.0, reverb_size: 0.5, duck: false, sync: None,
+            sounds: vec![], songs: vec![], presets: Preset::builtins(),
+            key_stop: None, key_mute: None, key_music: None, preset: 0, light: false, setup_done: false, close_to_tray: true, next_id: 1 }
+    }
+}
+impl Config {
+    pub fn settings(&self, mic_mute: bool) -> Settings {
+        Settings { mic_db: self.mic_db, music_db: self.music_db, sounds_db: self.sounds_db, monitor_db: self.monitor_db, mic_mute, self_listen: self.self_listen,
+            gate: self.gate, gate_db: self.gate_db, auto_level: self.auto_level, reverb: self.reverb, reverb_size: self.reverb_size,
+            duck_db: if self.duck { 8.0 } else { 0.0 }, sync: self.sync.unwrap_or(0.0) }
+    }
+    pub fn new_id(&mut self) -> u32 { let i = self.next_id; self.next_id += 1; i }
+    pub fn load(p: &Paths) -> Self {
+        let f = p.config();
+        let Ok(t) = fs::read_to_string(&f) else { return Self::default() };
+        match serde_json::from_str::<Config>(&t) {
+            Ok(mut c) => {
+                if c.presets.is_empty() { c.presets = Preset::builtins() }
+                c.next_id = c.next_id.max(1 + c.sounds.iter().map(|s| s.id).chain(c.songs.iter().map(|s| s.id)).max().unwrap_or(0));
+                c
+            }
+            Err(_) => {
+                // Beschädigte Datei aufheben statt überschreiben
+                let _ = fs::rename(&f, f.with_extension("defekt.json"));
+                Self::default()
+            }
+        }
+    }
+    pub fn save(&self, p: &Paths) -> io::Result<()> {
+        let f = p.config();
+        let t = f.with_extension("tmp");
+        fs::write(&t, serde_json::to_string_pretty(self)?)?;
+        fs::rename(t, f)
+    }
+}
+
+#[derive(Clone)]
+pub struct Paths { pub root: PathBuf }
+impl Paths {
+    pub fn new() -> io::Result<Self> {
+        let base = if let Some(d) = std::env::var_os("SOUNDBOARD_DIR") { PathBuf::from(d) }
+            else if cfg!(windows) { PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("Soundboard") }
+            else { PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Application Support/Soundboard") };
+        let p = Self { root: base };
+        for d in ["sounds", "songs", "tools", "tmp"] { fs::create_dir_all(p.root.join(d))?; }
+        // Reste eines abgebrochenen Imports
+        for e in fs::read_dir(p.root.join("tmp"))?.flatten() { let _ = fs::remove_file(e.path()); }
+        Ok(p)
+    }
+    pub fn config(&self) -> PathBuf { self.root.join("config.json") }
+    pub fn sound(&self, id: u32) -> PathBuf { self.root.join("sounds").join(format!("{id}.sbc")) }
+    pub fn song(&self, id: u32) -> PathBuf { self.root.join("songs").join(format!("{id}.sbc")) }
+    pub fn tools(&self) -> PathBuf { self.root.join("tools") }
+    pub fn tmp(&self) -> PathBuf { self.root.join("tmp") }
+}
+pub fn stem(p: &Path) -> String { p.file_stem().map(|s| s.to_string_lossy().trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Sound".into()) }
