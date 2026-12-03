@@ -1,0 +1,251 @@
+//! Der Mischer. Läuft im Takt des virtuellen Kabels, ohne Speicheranforderung und ohne Sperren.
+use crate::{FS, RATE, TARGET_LUFS, biquad::Biquad, calib::Calibration, db_to_lin,
+    dynamics::{Gate, LOOKAHEAD, Leveler, Limiter}, fx::{VoiceChain, VoiceParams}, reverb::Reverb, stream::Voice};
+use rtrb::{Consumer, Producer, RingBuffer};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicU32, Ordering::Relaxed}};
+
+pub const MAX_BLOCK: usize = 256;
+const SLOTS: usize = 24;
+const DELAY: usize = 1 << 15; // 0,68 s
+const XFADE: f32 = 1.0 / 1440.0; // 30 ms
+
+#[derive(Clone, Copy, Debug)]
+pub struct Settings {
+    pub mic_db: f32, pub music_db: f32, pub sounds_db: f32, pub monitor_db: f32,
+    pub mic_mute: bool, pub self_listen: bool,
+    pub gate: bool, pub gate_db: f32, pub auto_level: bool,
+    pub reverb: f32, pub reverb_size: f32,
+    /// 0 = aus, sonst Absenkung der Musik beim Sprechen in dB
+    pub duck_db: f32,
+    /// Gemessene Verzögerung Kopfhörer → Mikrofon in Samples
+    pub sync: f32,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self { mic_db: 0.0, music_db: -2.0, sounds_db: 0.0, monitor_db: 0.0, mic_mute: false, self_listen: false,
+               gate: true, gate_db: -50.0, auto_level: true, reverb: 0.0, reverb_size: 0.5, duck_db: 0.0, sync: 0.0 }
+    }
+}
+
+pub enum Cmd {
+    Settings(Settings),
+    /// Preset wechseln (mit Überblendung)
+    Preset(VoiceParams),
+    /// Regler bewegen
+    Tweak(VoiceParams),
+    PlaySound(Box<Voice>),
+    /// Neues Musikstück, altes wird ausgeblendet
+    PlayMusic(Box<Voice>),
+    PauseMusic(bool),
+    StopMusic,
+    StopSound(u32),
+    SoundGain(u32, f32),
+    StopAll,
+    Calibrate(Box<Calibration>),
+}
+
+/// Kommt aus dem Audio-Thread zurück, damit dort nichts freigegeben wird.
+pub enum Event { Free(Box<Voice>), Calibrated(Box<Calibration>) }
+
+#[derive(Default)]
+pub struct Meters { mic: AtomicU32, voice: AtomicU32, music: AtomicU32, sounds: AtomicU32, out: AtomicU32, pub voice_open: AtomicBool }
+impl Meters {
+    /// Spitzenwerte seit dem letzten Abruf: Mikrofon, Stimme, Musik, Sounds, Ausgang
+    pub fn take(&self) -> [f32; 5] {
+        [&self.mic, &self.voice, &self.music, &self.sounds, &self.out].map(|a| f32::from_bits(a.swap(0, Relaxed)))
+    }
+}
+fn peak(a: &AtomicU32, v: f32) { if v > f32::from_bits(a.load(Relaxed)) { a.store(v.to_bits(), Relaxed) } }
+
+pub struct Handle { pub cmd: Producer<Cmd>, pub events: Consumer<Event>, pub meters: Arc<Meters> }
+
+struct Smooth(f32);
+impl Smooth { #[inline] fn to(&mut self, t: f32) -> f32 { self.0 += (t - self.0) * 0.002; self.0 } }
+
+pub struct Mixer {
+    cmd: Consumer<Cmd>, ev: Producer<Event>, meters: Arc<Meters>,
+    s: Settings, g_mic: Smooth, g_music: Smooth, g_sounds: Smooth, g_mon: Smooth, g_self: Smooth, g_duck: Smooth, g_rev: Smooth,
+    hp: Biquad, gate: Gate, lev: Leveler,
+    chain: [VoiceChain; 2], act: usize, xf: f32, pending: Option<VoiceParams>,
+    rev: Reverb, rev_tail: u32,
+    slots: [Option<Box<Voice>>; SLOTS], music: Option<u32>,
+    line: Vec<f32>, lw: usize, sync_cur: f32, sync_fade: f32, sync_next: f32,
+    lim_out: Limiter<1>, lim_mon: Limiter<2>,
+    calib: Option<Box<Calibration>>,
+    bus_m: Box<[f32; MAX_BLOCK * 2]>, bus_s: Box<[f32; MAX_BLOCK * 2]>,
+}
+
+pub fn mixer() -> (Mixer, Handle) {
+    let (ctx, crx) = RingBuffer::new(256);
+    let (etx, erx) = RingBuffer::new(256);
+    let meters = Arc::new(Meters::default());
+    let m = Mixer {
+        cmd: crx, ev: etx, meters: meters.clone(), s: Settings::default(),
+        g_mic: Smooth(1.0), g_music: Smooth(0.0), g_sounds: Smooth(1.0), g_mon: Smooth(1.0), g_self: Smooth(0.0), g_duck: Smooth(1.0), g_rev: Smooth(0.0),
+        hp: Biquad::highpass(FS, 75.0), gate: Gate::new(), lev: Leveler::new(TARGET_LUFS),
+        chain: [VoiceChain::new(), VoiceChain::new()], act: 0, xf: 1.0, pending: None,
+        rev: Reverb::new(), rev_tail: 0,
+        slots: [const { None }; SLOTS], music: None,
+        line: vec![0.0; DELAY], lw: 0, sync_cur: 0.0, sync_fade: 1.0, sync_next: 0.0,
+        lim_out: Limiter::new(-1.5), lim_mon: Limiter::new(-1.0),
+        calib: None, bus_m: Box::new([0.0; MAX_BLOCK * 2]), bus_s: Box::new([0.0; MAX_BLOCK * 2]),
+    };
+    (m, Handle { cmd: ctx, events: erx, meters })
+}
+
+impl Mixer {
+    fn free(&mut self, v: Box<Voice>) {
+        // Voller Ring: lieber Speicher behalten als im Audio-Thread freigeben.
+        if let Err(rtrb::PushError::Full(e)) = self.ev.push(Event::Free(v)) { std::mem::forget(e); }
+    }
+    fn add(&mut self, v: Box<Voice>) -> bool {
+        match self.slots.iter_mut().find(|s| s.is_none()) {
+            Some(s) => { *s = Some(v); true }
+            None => { self.free(v); false }
+        }
+    }
+    fn voice(&mut self, id: u32) -> Option<&mut Box<Voice>> { self.slots.iter_mut().flatten().find(|v| v.id == id) }
+
+    fn commands(&mut self) {
+        while let Ok(c) = self.cmd.pop() {
+            match c {
+                Cmd::Settings(s) => {
+                    self.gate.enabled = s.gate;
+                    self.gate.set_threshold(s.gate_db);
+                    self.lev.enabled = s.auto_level;
+                    self.s = s;
+                }
+                Cmd::Preset(p) => {
+                    if self.xf >= 1.0 { self.switch(p) } else { self.pending = Some(p) }
+                }
+                Cmd::Tweak(p) => {
+                    // Ein- oder Ausschalten der Tonhöhe ändert die Verzögerung: überblenden
+                    if p.latency() != self.chain[self.act].params().latency() {
+                        if self.xf >= 1.0 { self.switch(p) } else { self.pending = Some(p) }
+                    } else if self.pending.is_some() { self.pending = Some(p) }
+                    else { self.chain[self.act].set(p) }
+                }
+                Cmd::PlaySound(v) => { self.add(v); }
+                Cmd::PlayMusic(mut v) => {
+                    v.music = true;
+                    if let Some(id) = self.music.take() { if let Some(o) = self.voice(id) { o.pause(false); o.stop() } }
+                    let id = v.id;
+                    if self.add(v) { self.music = Some(id); }
+                }
+                Cmd::PauseMusic(on) => if let Some(id) = self.music { if let Some(v) = self.voice(id) { v.pause(on) } },
+                Cmd::StopMusic => if let Some(id) = self.music.take() { if let Some(v) = self.voice(id) { v.pause(false); v.stop() } },
+                Cmd::StopSound(id) => if let Some(v) = self.voice(id) { v.stop() },
+                Cmd::SoundGain(id, db) => if let Some(v) = self.voice(id) { v.set_gain(db) },
+                Cmd::StopAll => { self.music = None; for v in self.slots.iter_mut().flatten() { v.pause(false); v.stop() } }
+                Cmd::Calibrate(c) => self.calib = Some(c),
+            }
+        }
+    }
+    fn switch(&mut self, p: VoiceParams) {
+        self.act ^= 1;
+        self.chain[self.act].restart(p);
+        self.xf = 0.0;
+    }
+
+    /// `mic` mono, `out` mono (virtuelles Kabel), `mon` Stereo (Kopfhörer). Höchstens MAX_BLOCK Frames.
+    pub fn render(&mut self, mic: &[f32], out: &mut [f32], mon: &mut [[f32; 2]]) {
+        let n = mic.len();
+        debug_assert!(n <= MAX_BLOCK && out.len() == n && mon.len() == n);
+        self.commands();
+
+        self.bus_m[..n * 2].fill(0.0);
+        self.bus_s[..n * 2].fill(0.0);
+        for i in 0..SLOTS {
+            let Some(v) = &mut self.slots[i] else { continue };
+            let id = v.id;
+            let bus = if v.music { &mut self.bus_m } else { &mut self.bus_s };
+            if !v.mix(&mut bus[..n * 2]) {
+                if self.music == Some(id) { self.music = None; }
+                let v = self.slots[i].take().unwrap();
+                self.free(v);
+            }
+        }
+
+        // Musik im Mix für die anderen um Hörweg plus Effektlaufzeit verzögern
+        let want = (self.s.sync + self.chain[self.act].params().latency() as f32).clamp(0.0, (DELAY - MAX_BLOCK) as f32);
+        if self.sync_fade >= 1.0 && (want - self.sync_cur).abs() >= 1.0 { self.sync_next = want; self.sync_fade = 0.0; }
+
+        let (t_mic, t_mus, t_snd, t_mon) = (if self.s.mic_mute { 0.0 } else { db_to_lin(self.s.mic_db) }, db_to_lin(self.s.music_db), db_to_lin(self.s.sounds_db), db_to_lin(self.s.monitor_db));
+        let t_self = self.s.self_listen as u8 as f32;
+        let duck = db_to_lin(-self.s.duck_db.abs());
+        let (mut pk_mic, mut pk_v, mut pk_m, mut pk_s, mut pk_o) = (0f32, 0f32, 0f32, 0f32, 0f32);
+
+        for i in 0..n {
+            let raw = if mic[i].is_finite() { mic[i] } else { 0.0 };
+            pk_mic = pk_mic.max(raw.abs());
+            let test = match &mut self.calib { Some(c) => Some(c.tick(raw)), None => None };
+
+            // Stimme
+            let x = self.hp.run(raw);
+            let x = self.gate.run(x);
+            let open = self.gate.is_open();
+            let x = self.lev.run(x, open);
+            let mut y = self.chain[self.act].run(x, open);
+            if self.xf < 1.0 {
+                let o = self.chain[self.act ^ 1].run(x, open);
+                // Neue Kette braucht erst ihre Laufzeit, bis Ton kommt
+                let hold = self.chain[self.act].params().latency() as f32 * XFADE;
+                self.xf = (self.xf + XFADE / (1.0 + hold)).min(1.0);
+                let t = ((self.xf * (1.0 + hold) - hold).max(0.0)).min(1.0);
+                y = y * t + o * (1.0 - t);
+                if self.xf >= 1.0 { if let Some(p) = self.pending.take() { self.switch(p) } }
+            }
+            let y = y * self.g_mic.to(t_mic);
+            let wet = self.g_rev.to(self.s.reverb);
+            if wet > 0.001 { self.rev_tail = RATE * 3 }
+            let y = if self.rev_tail > 0 {
+                self.rev_tail -= 1;
+                let r = y + self.rev.run(y, self.s.reverb_size) * wet * 2.0;
+                if self.rev_tail == 0 { self.rev.clear() }
+                r
+            } else { y };
+            pk_v = pk_v.max(y.abs());
+
+            // Musik und Sounds
+            let d = self.g_duck.to(if self.s.duck_db != 0.0 && open && self.s.gate { duck } else { 1.0 });
+            let gm = self.g_music.to(t_mus);
+            let gs = self.g_sounds.to(t_snd);
+            let m = [self.bus_m[i * 2] * gm, self.bus_m[i * 2 + 1] * gm];
+            let s = [self.bus_s[i * 2] * gs, self.bus_s[i * 2 + 1] * gs];
+            pk_m = pk_m.max(m[0].abs()).max(m[1].abs());
+            pk_s = pk_s.max(s[0].abs()).max(s[1].abs());
+
+            self.line[self.lw] = (m[0] + m[1]) * 0.5;
+            let tap = |k: f32| self.line[(self.lw + DELAY - k as usize) & (DELAY - 1)];
+            let mut dm = tap(self.sync_cur);
+            if self.sync_fade < 1.0 {
+                self.sync_fade = (self.sync_fade + XFADE).min(1.0);
+                dm += (tap(self.sync_next) - dm) * self.sync_fade;
+                if self.sync_fade >= 1.0 { self.sync_cur = self.sync_next }
+            }
+            self.lw = (self.lw + 1) & (DELAY - 1);
+
+            let mix = y + dm * d + (s[0] + s[1]) * 0.5;
+            let mix = if test.is_some() { 0.0 } else { mix };
+            let o = self.lim_out.run([mix])[0];
+            pk_o = pk_o.max(o.abs());
+            out[i] = o;
+
+            let gmon = self.g_mon.to(t_mon);
+            let gself = self.g_self.to(t_self);
+            let t = test.unwrap_or(0.0);
+            let k = if test.is_some() { 0.0 } else { gmon };
+            mon[i] = self.lim_mon.run([(m[0] * d + s[0] + y * gself) * k + t, (m[1] * d + s[1] + y * gself) * k + t]);
+        }
+        if self.calib.as_ref().is_some_and(|c| c.done()) {
+            if let Some(c) = self.calib.take() {
+                if let Err(rtrb::PushError::Full(e)) = self.ev.push(Event::Calibrated(c)) { std::mem::forget(e); }
+            }
+        }
+        let m = &self.meters;
+        peak(&m.mic, pk_mic); peak(&m.voice, pk_v); peak(&m.music, pk_m); peak(&m.sounds, pk_s); peak(&m.out, pk_o);
+        m.voice_open.store(self.gate.is_open(), Relaxed);
+    }
+    /// Laufzeit des Mischers in Samples, ohne Stimmeffekt.
+    pub const fn latency() -> usize { LOOKAHEAD }
+}

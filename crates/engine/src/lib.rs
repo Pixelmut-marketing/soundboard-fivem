@@ -1,14 +1,24 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! Audiokern des Soundboards. Ohne Plattformabhängigkeiten, dadurch vollständig testbar.
+pub mod biquad;
+pub mod calib;
+pub mod decode;
+pub mod dynamics;
+pub mod fx;
+pub mod link;
+pub mod loudness;
+pub mod mixer;
+pub mod pitch;
+pub mod resample;
+pub mod reverb;
+pub mod stream;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Interne Abtastrate. Alle Geräte werden darauf umgerechnet.
+pub const FS: f32 = 48_000.0;
+pub const RATE: u32 = 48_000;
+/// Ziel-Lautheit aller Quellen.
+pub const TARGET_LUFS: f32 = -18.0;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+#[inline]
+pub fn db_to_lin(db: f32) -> f32 { (db * 0.115_129_25).exp() }
+#[inline]
+pub fn lin_to_db(x: f32) -> f32 { 20.0 * x.max(1e-9).log10() }
