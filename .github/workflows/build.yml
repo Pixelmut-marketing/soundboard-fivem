@@ -1,0 +1,56 @@
+name: Windows
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tests
+        run: |
+          cargo test -p engine --release -- --nocapture --test-threads=1
+          cargo test -p soundboard --release -- --nocapture
+      - name: Taste im Hintergrund erkennen
+        continue-on-error: true
+        run: cargo test -p soundboard --release -- --ignored --nocapture
+      - name: Programm
+        run: cargo build -p soundboard --release
+      - name: Messen (ohne Audiogerät)
+        shell: pwsh
+        run: |
+          $env:SOUNDBOARD_NO_AUDIO = "1"; $env:SOUNDBOARD_DIR = "$env:RUNNER_TEMP\sb"
+          foreach ($mode in "versteckt", "sichtbar") {
+            if ($mode -eq "versteckt") { $env:SOUNDBOARD_HIDDEN = "1" } else { Remove-Item Env:SOUNDBOARD_HIDDEN }
+            $p = Start-Process target\release\soundboard.exe -PassThru
+            Start-Sleep 6; $p.Refresh()
+            if ($p.HasExited) { throw "Programm beendet sich: $($p.ExitCode)" }
+            $c = $p.TotalProcessorTime.TotalMilliseconds; Start-Sleep 20; $p.Refresh()
+            "{0}: privat {1:N1} MB, Arbeitssatz {2:N1} MB, CPU {3:N0} ms in 20 s" -f $mode, ($p.PrivateMemorySize64/1MB), ($p.WorkingSet64/1MB), ($p.TotalProcessorTime.TotalMilliseconds - $c)
+            Stop-Process $p; Start-Sleep 1
+          }
+      - name: Installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc installer\soundboard.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-ChildItem dist | ForEach-Object { "{0} {1:N1} MB {2}" -f $_.Name, ($_.Length/1MB), (Get-FileHash $_).Hash }
+      - name: Bildschirmfotos
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          cargo build -p soundboard --release --features shot --target-dir target-shot
+          New-Item -ItemType Directory -Force shots | Out-Null
+          $env:SOUNDBOARD_NO_AUDIO = "1"; $env:SOUNDBOARD_DIR = "$env:RUNNER_TEMP\sb2"; $env:SHOT = "shots"
+          $p = Start-Process target-shot\release\soundboard.exe -PassThru; if (-not $p.WaitForExit(60000)) { Stop-Process $p }
+      - uses: actions/upload-artifact@v4
+        with: { name: Soundboard-Setup, path: dist/*.exe, if-no-files-found: error }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: Bildschirmfotos, path: shots, if-no-files-found: ignore }
