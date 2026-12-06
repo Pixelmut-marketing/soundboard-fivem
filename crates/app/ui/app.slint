@@ -207,7 +207,7 @@ export component AppWindow inherits Window {
                     if root.no-sounds: VerticalLayout {
                         alignment: center; padding: 40px; spacing: 12px;
                         Txt { text: "Noch keine Sounds"; font-size: 26px; horizontal-alignment: center; }
-                        Txt { text: "Füge MP3, WAV, OGG, M4A oder FLAC hinzu. Danach legst du für jeden Sound eine Taste fest."; color: T.dim; wrap: word-wrap; horizontal-alignment: center; }
+                        Txt { text: "Füge MP3, WAV, OGG, M4A oder FLAC hinzu.\nDanach bekommt jeder Sound seine Taste."; color: T.dim; wrap: word-wrap; horizontal-alignment: center; }
                         HorizontalLayout { alignment: center; Btn { primary: true; text: "Sound hinzufügen"; clicked => { root.import-sounds(); } } }
                     }
                 }

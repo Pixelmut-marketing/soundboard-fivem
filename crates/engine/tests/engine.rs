@@ -301,6 +301,6 @@ fn rechenlast() {
         let _ = h.cmd.push(Cmd::Preset(p));
         let t = Instant::now();
         for c in x.chunks_exact(240) { let (mut o, mut mo) = ([0f32; 240], [[0f32; 2]; 240]); m.render(c, &mut o, &mut mo); }
-        println!("{n:6}: {:.2} % eines Kerns (dieser Mac)", t.elapsed().as_secs_f64() / 20.0 * 100.0);
+        println!("{n:6}: {:.2} % eines Kerns (dieser Rechner)", t.elapsed().as_secs_f64() / 20.0 * 100.0);
     }
 }
