@@ -29,29 +29,100 @@ export component Head inherits Txt {
 
 export component Rule inherits Rectangle { background: T.line; }
 
+// Symbole im 14er-Raster: gefüllt oder als Linie
+export component Ico inherits Rectangle {
+    in property <string> kind;
+    in property <color> tint: T.text;
+    in property <length> size: 14px;
+    property <bool> solid: kind == "play" || kind == "stop" || kind == "pause" || kind == "grid" || kind == "more" || kind == "prev";
+    width: size;
+    height: size;
+    Path {
+        x: 0; y: 0; width: root.size; height: root.size;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 14; viewbox-height: 14;
+        fill: root.solid ? root.tint : transparent;
+        stroke: root.solid ? transparent : root.tint;
+        stroke-width: 1.5px;
+        commands: root.kind == "play" ? "M 3.5 1.8 L 12 7 L 3.5 12.2 Z"
+            : root.kind == "stop" ? "M 3 3 L 11 3 L 11 11 L 3 11 Z"
+            : root.kind == "pause" ? "M 3.5 2.5 L 6 2.5 L 6 11.5 L 3.5 11.5 Z M 8 2.5 L 10.5 2.5 L 10.5 11.5 L 8 11.5 Z"
+            : root.kind == "prev" ? "M 2.5 2.5 L 4.5 2.5 L 4.5 11.5 L 2.5 11.5 Z M 12 2.5 L 5.5 7 L 12 11.5 Z"
+            : root.kind == "grid" ? "M 1.5 1.5 L 6 1.5 L 6 6 L 1.5 6 Z M 8 1.5 L 12.5 1.5 L 12.5 6 L 8 6 Z M 1.5 8 L 6 8 L 6 12.5 L 1.5 12.5 Z M 8 8 L 12.5 8 L 12.5 12.5 L 8 12.5 Z"
+            : root.kind == "more" ? "M 1.5 6 L 3.5 6 L 3.5 8 L 1.5 8 Z M 6 6 L 8 6 L 8 8 L 6 8 Z M 10.5 6 L 12.5 6 L 12.5 8 L 10.5 8 Z"
+            : root.kind == "plus" ? "M 7 2 L 7 12 M 2 7 L 12 7"
+            : root.kind == "close" ? "M 3 3 L 11 11 M 11 3 L 3 11"
+            : root.kind == "check" ? "M 2.5 7.5 L 5.5 10.5 L 11.5 3.5"
+            : root.kind == "mic" ? "M 7 1.5 C 5.9 1.5 5 2.4 5 3.5 L 5 7 C 5 8.1 5.9 9 7 9 C 8.1 9 9 8.1 9 7 L 9 3.5 C 9 2.4 8.1 1.5 7 1.5 Z M 2.8 6.5 C 2.8 9 4.7 10.9 7 10.9 C 9.3 10.9 11.2 9 11.2 6.5 M 7 10.9 L 7 12.8"
+            : root.kind == "mic-off" ? "M 7 1.5 C 5.9 1.5 5 2.4 5 3.5 L 5 7 C 5 8.1 5.9 9 7 9 C 8.1 9 9 8.1 9 7 L 9 3.5 C 9 2.4 8.1 1.5 7 1.5 Z M 2.8 6.5 C 2.8 9 4.7 10.9 7 10.9 C 9.3 10.9 11.2 9 11.2 6.5 M 7 10.9 L 7 12.8 M 1.5 1.5 L 12.5 12.5"
+            : root.kind == "music" ? "M 5 11 C 5 12.1 4.1 13 3 13 C 1.9 13 1 12.1 1 11 C 1 9.9 1.9 9 3 9 C 4.1 9 5 9.9 5 11 Z M 5 11 L 5 2.5 L 12.5 1 L 12.5 9.5 M 12.5 9.5 C 12.5 10.6 11.6 11.5 10.5 11.5 C 9.4 11.5 8.5 10.6 8.5 9.5 C 8.5 8.4 9.4 7.5 10.5 7.5 C 11.6 7.5 12.5 8.4 12.5 9.5 Z"
+            : root.kind == "setup" ? "M 1.5 3.5 L 12.5 3.5 M 1.5 10.5 L 12.5 10.5 M 4.5 1.5 L 4.5 5.5 M 9.5 8.5 L 9.5 12.5"
+            : "";
+    }
+}
+
 export component Btn inherits Rectangle {
     in property <string> text;
+    in property <string> icon;
     in property <bool> primary: false;
     in property <bool> active: false;
     in property <bool> danger: false;
     in property <bool> enabled: true;
     in property <bool> framed: false;
     callback clicked;
-    height: 32px;
-    border-width: framed && !primary ? 1px : 0px;
+    property <color> fg: !root.enabled ? T.faint : root.primary ? T.on-accent : root.active ? T.bg : root.danger ? T.danger : ta.has-hover ? T.text : T.dim;
+    property <length> side: root.text == "" ? 9px : root.primary || root.active || root.framed ? 14px : 9px;
+    height: 34px;
+    border-width: framed && !primary && !active ? 1px : 0px;
     border-color: ta.has-hover && enabled ? T.dim : T.line;
-    min-width: t.preferred-width + (primary || active || framed ? 28px : 16px);
-    border-radius: 3px;
-    background: !enabled ? transparent : primary ? (ta.has-hover ? T.accent.brighter(12%) : T.accent)
+    border-radius: 6px;
+    min-width: hl.preferred-width;
+    // nie breiter als der Inhalt
+    max-width: hl.preferred-width;
+    background: !enabled ? (primary ? T.hover : transparent) : primary ? (ta.has-hover ? T.accent.brighter(12%) : T.accent)
         : active ? T.danger : ta.has-hover ? T.hover : transparent;
-    t := Txt {
-        text: root.text;
-        horizontal-alignment: center;
-        width: 100%;
-        height: 100%;
-        color: !root.enabled ? T.faint : root.primary ? T.on-accent : root.active ? T.bg : root.danger ? T.danger : ta.has-hover ? T.text : T.dim;
+    hl := HorizontalLayout {
+        padding-left: root.side;
+        padding-right: root.side;
+        spacing: 8px;
+        alignment: center;
+        if root.icon != "": VerticalLayout { alignment: center; Ico { kind: root.icon; tint: root.fg; } }
+        if root.text != "": Txt { text: root.text; color: root.fg; horizontal-alignment: center; }
     }
     ta := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+// Kleines Schild für Tasten
+export component Badge inherits Rectangle {
+    in property <string> text;
+    height: 20px;
+    width: bt.preferred-width + 12px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: T.line;
+    background: T.bg;
+    bt := Txt { x: 6px; width: parent.width - 12px; height: 100%; text: root.text; font-size: 12px; color: T.dim; horizontal-alignment: center; }
+}
+
+export component Tab inherits Rectangle {
+    in property <string> text;
+    in property <bool> on;
+    callback clicked;
+    height: 32px;
+    width: tt.preferred-width + 26px;
+    border-radius: 16px;
+    border-width: root.on ? 0px : 1px;
+    border-color: T.line;
+    background: root.on ? T.text : ta.has-hover ? T.hover : transparent;
+    tt := Txt { x: 13px; width: parent.width - 26px; height: 100%; horizontal-alignment: center; text: root.text; font-size: 13px; color: root.on ? T.bg : ta.has-hover ? T.text : T.dim; }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+// Beschriftung über einem Eingabefeld
+export component Label inherits Txt {
+    height: 22px;
+    font-size: 12px;
+    color: T.faint;
+    vertical-alignment: bottom;
 }
 
 export component Switch inherits Rectangle {
@@ -120,13 +191,15 @@ export component Field inherits Rectangle {
     // Startwert; wird nur beim Wechsel von `key` neu übernommen, damit Tippen nie überschrieben wird
     in property <string> value;
     in property <int> key;
+    // ohne eigene Linie, wenn das Feld in einem Rahmen steht
+    in property <bool> bare;
     callback accepted(string);
     callback edited(string);
     changed key => { input.text = root.value; }
     init => { input.text = root.value; }
     height: 34px;
     background: transparent;
-    Rectangle { y: parent.height - 1px; height: 1px; background: input.has-focus ? T.accent : T.line; }
+    if !root.bare: Rectangle { y: parent.height - 1px; height: 1px; background: input.has-focus ? T.accent : T.line; }
     Txt { visible: input.text == ""; text: root.hint; color: T.faint; height: 100%; width: 100%; }
     input := TextInput {
         width: 100%; height: 100%;
@@ -135,6 +208,7 @@ export component Field inherits Rectangle {
         accepted => { root.accepted(self.text); }
         edited => { root.edited(self.text); }
     }
+    out property <bool> focused: input.has-focus;
     public function clear() { input.text = ""; }
 }
 

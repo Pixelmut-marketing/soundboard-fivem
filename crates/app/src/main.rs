@@ -31,6 +31,19 @@ fn open_url(u: &str) {
     #[cfg(not(windows))]
     let _ = Command::new("open").arg(u).spawn();
 }
+/// Kurzbeschreibung der Stimmen in der Reihenfolge von `Preset::builtins`
+fn note(builtin: Option<u8>) -> &'static str {
+    match builtin {
+        Some(0) => "Deine Stimme, sauber, ohne Effekt",
+        Some(1) => "Tief verfremdet, gut verständlich",
+        Some(2) => "Höher und heller",
+        Some(3) => "Tiefer und voller",
+        Some(4) => "Durchsage über einen Trichter",
+        Some(5) => "Funk mit Rauschen und Klick",
+        Some(6) => "Funk mit Rotorgeräusch",
+        _ => "Eigene Einstellung",
+    }
+}
 fn key(k: &Option<config::Key>) -> SharedString { k.as_ref().map(|k| s(hotkeys::label(k))).unwrap_or_default() }
 
 fn target(a: &App, k: &str) -> Option<Target> {
@@ -58,8 +71,8 @@ fn apply(a: &mut App) {
     let items: Vec<SoundItem> = c.sounds.iter().filter(|x| a.page == ALL || x.page == a.page)
         .map(|x| SoundItem { id: x.id as i32, name: s(&x.name), key: key(&x.key), time: s(time(x.seconds)), progress: 0.0, playing: false }).collect();
     ui.sounds.set_vec(items);
-    w.set_no_sounds(c.sounds.is_empty());
-    w.set_presets(ModelRc::new(VecModel::from(c.presets.iter().enumerate().map(|(i, p)| PresetItem { name: s(&p.name), key: key(&p.key), active: i == c.preset }).collect::<Vec<_>>())));
+    w.set_sound_total(c.sounds.len() as i32);
+    w.set_presets(ModelRc::new(VecModel::from(c.presets.iter().enumerate().map(|(i, p)| PresetItem { name: s(&p.name), note: s(note(p.builtin)), key: key(&p.key), active: i == c.preset }).collect::<Vec<_>>())));
     let playing = v.music.map(|m| m.0);
     w.set_songs(ModelRc::new(VecModel::from(c.songs.iter().map(|x| SongItem { id: x.id as i32, title: s(&x.title), time: s(clock(x.seconds)), playing: playing == Some(x.id) }).collect::<Vec<_>>())));
     if let Some(x) = c.sounds.iter().find(|x| x.id == a.sel) { w.set_edit(Edit { id: x.id as i32, name: s(&x.name), page: s(&x.page), key: key(&x.key), db: x.db }) }
@@ -194,7 +207,7 @@ fn create() -> Result<(), slint::PlatformError> {
     timer.start(TimerMode::Repeated, Duration::from_millis(66), move || tick(&mut seen));
     w.show()?;
     with(|a| {
-        if a.view.as_ref().is_some_and(|v| !v.cfg.setup_done) { w.set_show_setup(true) }
+        if a.view.as_ref().is_some_and(|v| !v.cfg.setup_done) { w.set_view(3) }
         a.ui = Some(Ui { win: w, sounds, _timer: timer });
         apply(a)
     });
@@ -228,7 +241,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let l = l2.clone();
         let _ = slint::invoke_from_event_loop(move || {
             let v = l.lock().unwrap().take();
-            if let Some(v) = v { with(|a| { let first = a.view.is_none(); if first && !v.cfg.setup_done { if let Some(u) = &a.ui { u.win.set_show_setup(true) } } a.view = Some(v); apply(a) }); }
+            if let Some(v) = v { with(|a| { let first = a.view.is_none(); if first && !v.cfg.setup_done { if let Some(u) = &a.ui { u.win.set_view(3) } } a.view = Some(v); apply(a) }); }
         });
     });
     APP.with(|a| *a.borrow_mut() = Some(App { tx, live, view: None, ui: None, page: ALL.into(), sel: 0 }));
@@ -263,8 +276,12 @@ fn shots() {
     let dir = std::env::var("SHOT").expect("SHOT");
     let step = Rc::new(std::cell::Cell::new(0));
     let t = Box::leak(Box::new(Timer::default()));
-    let views: &[(&str, u32, u32, i32, bool, bool, bool)] = &[("haupt", 1080, 720, 0, false, false, false), ("sound", 1080, 720, 1, false, false, false), ("stimme", 1080, 720, 2, false, false, false), ("titel", 1080, 720, 0, true, false, false),
-        ("einrichten", 1280, 900, 0, false, true, false), ("klein", 820, 600, 0, false, false, false), ("klein-einrichten", 820, 600, 0, false, true, false), ("gross", 1920, 1080, 0, false, false, false), ("hell", 1080, 720, 0, false, false, true)];
+    // Name, Breite, Höhe, Bereich, Sound bearbeiten, Stimme anpassen, hell
+    let views: &[(&str, u32, u32, i32, bool, bool, bool)] = &[("sounds", 1080, 720, 0, false, false, false), ("sound-bearbeiten", 1080, 720, 0, true, false, false),
+        ("stimme", 1080, 720, 1, false, false, false), ("stimme-anpassen", 1080, 720, 1, false, true, false), ("musik", 1080, 720, 2, false, false, false),
+        ("musik-laeuft", 1080, 720, 2, false, false, false), ("sounds-mit-musik", 1080, 720, 0, false, false, false), ("einrichten", 1280, 900, 3, false, false, false),
+        ("klein", 820, 600, 0, false, false, false), ("klein-stimme", 820, 600, 1, false, false, false), ("klein-musik", 820, 600, 2, false, false, false), ("klein-einrichten", 820, 600, 3, false, false, false),
+        ("gross", 1920, 1080, 0, false, false, false), ("hell", 1080, 720, 0, false, false, true), ("hell-musik", 1080, 720, 2, false, false, true)];
     t.start(TimerMode::Repeated, Duration::from_millis(500), move || {
         let i = step.get();
         step.set(i + 1);
@@ -274,8 +291,12 @@ fn shots() {
         match shoot {
             0 => {
                 w.window().set_size(slint::LogicalSize::new(v.1 as f32, v.2 as f32));
-                w.set_side(v.3); w.set_show_songs(v.4); w.set_show_setup(v.5); w.global::<T>().set_light(v.6);
-                if v.3 == 1 { w.invoke_select_sound(1); }
+                w.set_view(v.3); w.set_editing(v.4); w.set_tuning(v.5); w.global::<T>().set_light(v.6);
+                if v.4 { w.invoke_select_sound(1); }
+                // Laufende Musik nur für das Foto vorgeben
+                let on = v.0.contains("laeuft") || v.0.contains("mit-musik");
+                w.set_song_on(on); w.set_song_paused(false); w.set_song_title(s(if on { "Bohemian Rhapsody (Karaoke-Version)" } else { "" }));
+                w.set_song_pos(s("1:23")); w.set_song_len(s("5:55")); w.set_song_progress(if on { 0.23 } else { 0.0 });
             }
             2 => { let b = w.window().take_snapshot().expect("Foto"); std::fs::write(format!("{dir}/{}_{}x{}.rgba", v.0, b.width(), b.height()), b.as_bytes()).unwrap(); }
             _ => {}
