@@ -2,10 +2,18 @@
 //! Mikrofon, Kopfhörer und virtuelles Kabel auseinander und es knackt.
 use crate::{RATE, resample::Resampler};
 use rtrb::{Consumer, Producer, RingBuffer};
-use std::sync::{Arc, atomic::{AtomicU64, Ordering::Relaxed}};
+use std::sync::{Arc, atomic::{AtomicU32, AtomicU64, Ordering::Relaxed}};
 
 #[derive(Default)]
-pub struct LinkStats { pub underruns: AtomicU64, pub overruns: AtomicU64 }
+pub struct LinkStats {
+    pub underruns: AtomicU64, pub overruns: AtomicU64,
+    /// Aktuelle Laufzeit durch den Vorrat in Mikrosekunden
+    pub delay_us: AtomicU32,
+}
+impl LinkStats {
+    /// Laufzeit in Samples bei 48 kHz
+    pub fn delay(&self) -> f32 { self.delay_us.load(Relaxed) as f32 * RATE as f32 / 1e6 }
+}
 
 pub struct LinkTx<const CH: usize> { tx: Producer<[f32; CH]>, stats: Arc<LinkStats> }
 impl<const CH: usize> LinkTx<CH> {
@@ -16,7 +24,7 @@ impl<const CH: usize> LinkTx<CH> {
 }
 
 pub struct LinkRx<const CH: usize> {
-    rx: Consumer<[f32; CH]>, rs: Resampler<CH>, base: f64, target: f64, max_target: f64, fill: f64, integ: f64, corr: f64,
+    rx: Consumer<[f32; CH]>, rs: Resampler<CH>, base: f64, rate_in: f64, target: f64, max_target: f64, fill: f64, integ: f64, corr: f64,
     /// Größte Lieferung am Stück und Füllstand nach dem letzten Lesen
     burst: f64, left: f64,
     primed: bool, gain: f32, pub stats: Arc<LinkStats>,
@@ -28,13 +36,13 @@ pub fn link<const CH: usize>(rate_in: u32, rate_out: u32, target_ms: f64) -> (Li
     let stats = Arc::new(LinkStats::default());
     let base = rate_in as f64 / rate_out as f64;
     (LinkTx { tx, stats: stats.clone() },
-     LinkRx { rx, rs: Resampler::new(24, base), base, target: target_ms * rate_in as f64 / 1000.0, max_target: 0.25 * rate_in as f64, fill: 0.0, integ: 0.0, corr: 0.0,
+     LinkRx { rx, rs: Resampler::new(24, base), base, rate_in: rate_in as f64, target: target_ms * rate_in as f64 / 1000.0, max_target: 0.25 * rate_in as f64, fill: 0.0, integ: 0.0, corr: 0.0,
               burst: 0.0, left: 0.0, primed: false, gain: 0.0, stats })
 }
 
 impl<const CH: usize> LinkRx<CH> {
     /// Verzögerung in Millisekunden (Zielvorrat plus Filter).
-    pub fn latency_ms(&self) -> f64 { (self.target + self.rs.delay()) / (RATE as f64 * self.base) * 1000.0 }
+    pub fn latency_ms(&self) -> f64 { (self.target + self.rs.delay()) / self.rate_in * 1000.0 }
     /// Vorrat, der auch bei Geräten reicht, die in großen Happen liefern oder abholen.
     fn want(&self, n: usize) -> f64 { self.target.max(self.burst * 0.6 + n as f64 * self.base + 96.0).min(self.max_target.max(self.target)) }
     pub fn read(&mut self, out: &mut [[f32; CH]]) {
@@ -43,6 +51,7 @@ impl<const CH: usize> LinkRx<CH> {
         let came = avail - self.left;
         if came > self.burst { self.burst = came } else { self.burst -= self.burst * 2e-5 * out.len() as f64 / 48.0 }
         let target = self.want(out.len());
+        self.stats.delay_us.store(((target + self.rs.delay()) / self.rate_in * 1e6) as u32, Relaxed);
         if !self.primed {
             self.left = avail;
             if avail < target { out.fill([0.0; CH]); return; }

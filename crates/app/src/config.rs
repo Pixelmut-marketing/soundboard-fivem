@@ -45,11 +45,14 @@ impl Preset {
 pub struct Config {
     pub mic: Option<String>, pub headphones: Option<String>, pub cable: Option<String>,
     pub mic_db: f32, pub music_db: f32, pub sounds_db: f32, pub monitor_db: f32,
+    /// Mithören als Spiegel: genau das hören, was die anderen hören
     pub self_listen: bool,
+    /// Echo vom eigenen Kopfhörer aus dem Mikrofon herausrechnen
+    pub echo: bool,
     /// Störgeräusche entfernen, ohne Sprache stumm
     pub gate: bool, pub auto_level: bool,
     pub reverb: f32, pub reverb_size: f32, pub duck: bool,
-    /// Gemessener Takt-Ausgleich in Samples, None = noch nicht gemessen
+    /// Feinkorrektur aus der Messung zum automatisch ermittelten Weg Kopfhörer → Mikrofon (Samples), None = nicht gemessen
     pub sync: Option<f32>,
     pub sounds: Vec<Sound>, pub songs: Vec<Song>, pub presets: Vec<Preset>,
     pub key_stop: Option<Key>, pub key_mute: Option<Key>, pub key_music: Option<Key>,
@@ -58,30 +61,35 @@ pub struct Config {
     #[serde(default)] pub version: u32,
 }
 /// 2: Stimmen neu abgestimmt, Links ohne Übersteuern eingelesen
-pub const VERSION: u32 = 2;
+/// 3: Takt-Ausgleich läuft automatisch, eine Messung ist nur noch Feinkorrektur
+pub const VERSION: u32 = 3;
 impl Default for Config {
     fn default() -> Self {
         let s = Settings::default();
         Self { mic: None, headphones: None, cable: None, mic_db: s.mic_db, music_db: s.music_db, sounds_db: s.sounds_db, monitor_db: s.monitor_db,
-            self_listen: false, gate: true, auto_level: true, reverb: 0.0, reverb_size: 0.5, duck: false, sync: None,
+            self_listen: false, echo: true, gate: true, auto_level: true, reverb: 0.0, reverb_size: 0.5, duck: false, sync: None,
             sounds: vec![], songs: vec![], presets: Preset::builtins(),
             key_stop: None, key_mute: None, key_music: None, preset: 0, light: false, setup_done: false, close_to_tray: true, next_id: 1, version: VERSION }
     }
 }
 impl Config {
     pub fn settings(&self, mic_mute: bool) -> Settings {
-        Settings { mic_db: self.mic_db, music_db: self.music_db, sounds_db: self.sounds_db, monitor_db: self.monitor_db, mic_mute, self_listen: self.self_listen,
+        Settings { mic_db: self.mic_db, music_db: self.music_db, sounds_db: self.sounds_db, monitor_db: self.monitor_db, mic_mute, self_listen: self.self_listen, echo: self.echo,
             gate: self.gate, auto_level: self.auto_level, reverb: self.reverb, reverb_size: self.reverb_size,
             duck_db: if self.duck { 8.0 } else { 0.0 }, sync: self.sync.unwrap_or(0.0) }
     }
     /// Mitgelieferte Stimmen auf den neuen Klang bringen (Tasten bleiben) und Link-Titel neu laden lassen,
     /// weil ältere Fassungen laute Musik beim Einlesen übersteuert haben.
     fn upgrade(&mut self, p: &Paths) {
-        let fresh = Preset::builtins();
-        for x in self.presets.iter_mut() {
-            if let Some(n) = x.builtin.and_then(|b| fresh.get(b as usize)) { *x = Preset { key: x.key, ..n.clone() } }
+        if self.version < 2 {
+            let fresh = Preset::builtins();
+            for x in self.presets.iter_mut() {
+                if let Some(n) = x.builtin.and_then(|b| fresh.get(b as usize)) { *x = Preset { key: x.key, ..n.clone() } }
+            }
+            for s in self.songs.drain(..) { let _ = fs::remove_file(p.song(s.id)); }
         }
-        for s in self.songs.drain(..) { let _ = fs::remove_file(p.song(s.id)); }
+        // Frühere Messungen enthielten den ganzen Weg; jetzt misst die App den selbst, die alte Zahl passt nicht mehr
+        if self.version < 3 { self.sync = None }
         self.version = VERSION;
     }
     pub fn new_id(&mut self) -> u32 { let i = self.next_id; self.next_id += 1; i }
@@ -156,5 +164,20 @@ mod tests {
         c2.presets[1].pitch = 1.0;
         c2.save(&p).unwrap();
         assert_eq!(Config::load(&p).presets[1].pitch, 1.0);
+    }
+    #[test]
+    fn stand_0_1_2_behaelt_titel_und_stimmen() {
+        let root = std::env::temp_dir().join("sb-config-upgrade-3");
+        let _ = fs::remove_dir_all(&root);
+        for d in ["sounds", "songs"] { fs::create_dir_all(root.join(d)).unwrap(); }
+        let p = Paths { root };
+        fs::write(p.song(3), b"titel").unwrap();
+        fs::write(p.config(), r#"{"version":2,"sync":3600.0,"presets":[{"name":"Klar","builtin":0},{"name":"Meine","pitch":2.0}],
+            "songs":[{"id":3,"title":"Neu","seconds":3.0}],"next_id":4}"#).unwrap();
+        let c = Config::load(&p);
+        assert_eq!((c.version, c.sync, c.echo), (VERSION, None, true));
+        assert_eq!(c.songs.len(), 1);
+        assert!(p.song(3).exists());
+        assert_eq!(c.presets[1].pitch, 2.0);
     }
 }

@@ -12,7 +12,12 @@ slint::include_modules!();
 
 const FONT: &str = if cfg!(windows) { "Bahnschrift" } else { "DIN Alternate" };
 const ALL: &str = "Alle";
-const NOT_MEASURED: &str = "nicht gemessen";
+/// Takt für Karaoke: läuft von selbst, sobald Mikrofon und Kopfhörer laufen
+fn sync_state(r: &audio::Running, c: &config::Config, route_ms: f32) -> String {
+    if r.mic.is_none() || r.headphones.is_none() { return "wartet auf Mikrofon und Kopfhörer".into() }
+    let ms = route_ms + c.sync.unwrap_or(0.0) / engine::FS * 1000.0;
+    if c.sync.is_some() { format!("automatisch, {ms:.0} ms, nachgemessen") } else { format!("automatisch, {ms:.0} ms") }
+}
 
 struct Ui { win: AppWindow, sounds: Rc<VecModel<SoundItem>>, _timer: Timer }
 struct App { tx: Sender<Msg>, live: Arc<Live>, view: Option<View>, ui: Option<Ui>, page: String, sel: u32 }
@@ -83,10 +88,10 @@ fn apply(a: &mut App) {
     w.set_voice(Voice { index: c.preset as i32, kind: p.builtin.map(|b| b as i32).unwrap_or(-1), name: s(&p.name), note: s(note(p.builtin)), key: key(&p.key), builtin: p.builtin.is_some(),
         pitch: p.pitch, formant: p.formant, low: p.low_cut, high: if p.high_cut <= 0.0 { 12_000.0 } else { p.high_cut },
         drive: p.drive, presence: p.presence, noise: p.noise, squelch: p.squelch, rotor: p.rotor, compress: p.compress, gain: p.gain_db, body: p.body, horn: p.horn });
-    w.set_mix(Mix { mic: c.mic_db, music: c.music_db, sounds: c.sounds_db, monitor: c.monitor_db, reverb: c.reverb, size: c.reverb_size, self_listen: c.self_listen, gate: c.gate, auto: c.auto_level, duck: c.duck, light: c.light, tray: c.close_to_tray });
+    w.set_mix(Mix { mic: c.mic_db, music: c.music_db, sounds: c.sounds_db, monitor: c.monitor_db, reverb: c.reverb, size: c.reverb_size, self_listen: c.self_listen, echo: c.echo, gate: c.gate, auto: c.auto_level, duck: c.duck, light: c.light, tray: c.close_to_tray });
     let r = &v.running;
     w.set_setup(Setup { cable: s(r.cable.as_deref().unwrap_or("")), mic: s(r.mic.as_deref().unwrap_or("")), head: s(r.headphones.as_deref().unwrap_or("")), problem: s(r.problem.as_deref().unwrap_or("")),
-        sync: s(c.sync.map(|x| format!("{:.0} ms ausgeglichen", x / engine::FS * 1000.0)).unwrap_or(NOT_MEASURED.into())), tools: v.tools, recording: v.recording, calibrating: v.calibrating, has_rec: v.has_recording,
+        sync: s(sync_state(r, c, v.route_ms)), sync_ok: r.mic.is_some() && r.headphones.is_some(), measured: c.sync.is_some(), tools: v.tools, recording: v.recording, calibrating: v.calibrating, has_rec: v.has_recording,
         key_stop: key(&c.key_stop), key_mute: key(&c.key_mute), key_music: key(&c.key_music) });
     let list = |d: &[audio::Dev], run: &Option<String>| ModelRc::new(VecModel::from(d.iter().map(|x| DevItem { id: s(&x.id), name: s(&x.name), active: run.as_deref() == Some(x.name.as_str()) }).collect::<Vec<_>>()));
     w.set_mics(list(&v.devices.inputs, &r.mic));
@@ -178,7 +183,7 @@ fn create() -> Result<(), slint::PlatformError> {
     w.on_voice_action(|n| { let i = with(|a| a.view.as_ref().map(|v| v.cfg.preset)).flatten(); if let Some(i) = i { send(match n.as_str() { "new" => Msg::NewPreset, "reset" => Msg::ResetPreset(i), _ => Msg::DeletePreset(i) }) } });
     w.on_rename_preset(|t| { let i = with(|a| a.view.as_ref().map(|v| v.cfg.preset)).flatten(); if let Some(i) = i { send(Msg::RenamePreset(i, t.to_string())) } });
     w.on_level(|n, v| { let l = match n.as_str() { "mic" => Level::Mic, "music" => Level::Music, "sounds" => Level::Sounds, "monitor" => Level::Monitor, "reverb" => Level::Reverb, "size" => Level::ReverbSize, _ => return }; send(Msg::Level(l, v)) });
-    w.on_toggle(|n| send(Msg::Toggle(match n.as_str() { "self" => Toggle::SelfListen, "gate" => Toggle::Gate, "auto" => Toggle::AutoLevel, "duck" => Toggle::Duck, "light" => Toggle::Light, _ => Toggle::CloseToTray })));
+    w.on_toggle(|n| send(Msg::Toggle(match n.as_str() { "self" => Toggle::SelfListen, "echo" => Toggle::Echo, "gate" => Toggle::Gate, "auto" => Toggle::AutoLevel, "duck" => Toggle::Duck, "light" => Toggle::Light, _ => Toggle::CloseToTray })));
     w.on_stop_all(|| send(Msg::StopAll));
     w.on_mute(|| send(Msg::Mute));
     w.on_link(|u| send(Msg::Link(u.to_string())));
@@ -195,7 +200,8 @@ fn create() -> Result<(), slint::PlatformError> {
         "setup-close" => send(Msg::SetupDone),
         "calibrate" => send(Msg::Calibrate),
         "clear-sync" => send(Msg::ClearSync),
-        "record" => send(Msg::Record),
+        "record" => send(Msg::Record(8.0)),
+        "probe" => send(Msg::Record(5.0)),
         "tools" => send(Msg::InstallTools),
         "save-rec" => if let Some(p) = rfd::FileDialog::new().set_file_name("testaufnahme.wav").add_filter("WAV", &["wav"]).save_file() { send(Msg::SaveRecording(p)) },
         _ => {}

@@ -3,6 +3,7 @@ pub mod biquad;
 pub mod calib;
 pub mod decode;
 pub mod denoise;
+pub mod echo;
 pub mod dynamics;
 pub mod fx;
 pub mod link;

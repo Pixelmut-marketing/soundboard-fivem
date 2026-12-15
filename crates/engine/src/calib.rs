@@ -7,7 +7,12 @@ const GAP: usize = 24_000; // 500 ms
 const REPEATS: usize = 6;
 const MAX_DELAY: usize = 19_200; // 400 ms
 
-pub struct Calibration { rec: Vec<f32>, n: usize, chirp: Vec<f32> }
+pub struct Calibration {
+    rec: Vec<f32>, n: usize, chirp: Vec<f32>,
+    /// Automatisch ermittelter Weg Kopfhörer → Mikrofon zum Zeitpunkt der Messung (Samples).
+    /// Die Messung korrigiert nur, was die Geräte nicht selbst melden.
+    pub route: f32,
+}
 
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum CalibError { TooQuiet, Unstable }
@@ -21,7 +26,7 @@ impl Calibration {
             let w = 0.5 - 0.5 * (TAU * i as f32 / CHIRP as f32).cos();
             ph.sin() * w
         }).collect();
-        Self { rec: vec![0.0; GAP * REPEATS + MAX_DELAY], n: 0, chirp }
+        Self { rec: vec![0.0; GAP * REPEATS + MAX_DELAY], n: 0, chirp, route: 0.0 }
     }
     pub fn done(&self) -> bool { self.n >= self.rec.len() }
     /// Ein Sample: nimmt auf, liefert das Testsignal für den Kopfhörer.

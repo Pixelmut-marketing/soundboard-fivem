@@ -1,5 +1,5 @@
 //! Der Mischer. Läuft im Takt des virtuellen Kabels, ohne Speicheranforderung und ohne Sperren.
-use crate::{FS, RATE, TARGET_LUFS, biquad::Biquad, calib::Calibration, db_to_lin, denoise::{self, Denoiser},
+use crate::{FS, RATE, TARGET_LUFS, biquad::Biquad, calib::Calibration, db_to_lin, denoise::{self, Denoiser}, echo::Echo,
     dynamics::{LOOKAHEAD, Leveler, Limiter}, fx::{VoiceChain, VoiceParams}, reverb::Reverb, stream::Voice};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::{Arc, atomic::{AtomicBool, AtomicU32, Ordering::Relaxed}};
@@ -12,18 +12,22 @@ const XFADE: f32 = 1.0 / 1440.0; // 30 ms
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
     pub mic_db: f32, pub music_db: f32, pub sounds_db: f32, pub monitor_db: f32,
-    pub mic_mute: bool, pub self_listen: bool,
+    pub mic_mute: bool,
+    /// Mithören als Spiegel: im Kopfhörer genau der Mix der anderen (die Musik läuft dort voraus, damit Gesang passt)
+    pub self_listen: bool,
+    /// Echo vom eigenen Kopfhörer aus dem Mikrofon herausrechnen
+    pub echo: bool,
     /// Störgeräusche entfernen und ohne Sprache stumm
     pub gate: bool, pub auto_level: bool,
     pub reverb: f32, pub reverb_size: f32,
     /// 0 = aus, sonst Absenkung der Musik beim Sprechen in dB
     pub duck_db: f32,
-    /// Gemessene Verzögerung Kopfhörer → Mikrofon in Samples
+    /// Korrektur des automatisch ermittelten Wegs Kopfhörer → Mikrofon in Samples (aus der Messung, sonst 0)
     pub sync: f32,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { mic_db: 0.0, music_db: -2.0, sounds_db: 0.0, monitor_db: 0.0, mic_mute: false, self_listen: false,
+        Self { mic_db: 0.0, music_db: -2.0, sounds_db: 0.0, monitor_db: 0.0, mic_mute: false, self_listen: false, echo: true,
                gate: true, auto_level: true, reverb: 0.0, reverb_size: 0.5, duck_db: 0.0, sync: 0.0 }
     }
 }
@@ -59,7 +63,11 @@ impl Recording {
 pub enum Event { Free(Box<Voice>), Calibrated(Box<Calibration>), Recorded(Box<Recording>) }
 
 #[derive(Default)]
-pub struct Meters { mic: AtomicU32, voice: AtomicU32, music: AtomicU32, sounds: AtomicU32, out: AtomicU32, pub voice_open: AtomicBool }
+pub struct Meters {
+    mic: AtomicU32, voice: AtomicU32, music: AtomicU32, sounds: AtomicU32, out: AtomicU32, pub voice_open: AtomicBool,
+    /// Weg Kopfhörer → Mikrofon, wie ihn die Geräte melden (Mikrosekunden)
+    pub route_us: AtomicU32,
+}
 impl Meters {
     /// Spitzenwerte seit dem letzten Abruf: Mikrofon, Stimme, Musik, Sounds, Ausgang
     pub fn take(&self) -> [f32; 5] {
@@ -88,7 +96,11 @@ impl Smooth { #[inline] fn to(&mut self, t: f32) -> f32 { self.0 += (t - self.0)
 pub struct Mixer {
     cmd: Consumer<Cmd>, ev: Producer<Event>, meters: Arc<Meters>,
     s: Settings, g_mic: Smooth, g_music: Smooth, g_sounds: Smooth, g_mon: Smooth, g_self: Smooth, g_duck: Smooth, g_rev: Smooth,
-    hp: Biquad, dn: Box<Denoiser>, open: bool, lev: Leveler,
+    hp: Biquad, dn: Box<Denoiser>, ec: Box<Echo>, open: bool, lev: Leveler,
+    /// Spricht man gerade? Beim Mithören lernt die Echo-Entfernung dann nicht (sonst würde sie die eigene Stimme entfernen)
+    talking: bool,
+    /// Weg Kopfhörer → Mikrofon laut Geräten (Samples)
+    route: f32,
     chain: [VoiceChain; 2], act: usize, xf: f32, pending: Option<VoiceParams>,
     rev: Reverb, rev_tail: u32,
     slots: [Option<Box<Voice>>; SLOTS], music: Option<u32>,
@@ -105,7 +117,7 @@ pub fn mixer() -> (Mixer, Handle) {
     let m = Mixer {
         cmd: crx, ev: etx, meters: meters.clone(), s: Settings::default(),
         g_mic: Smooth(1.0), g_music: Smooth(0.0), g_sounds: Smooth(1.0), g_mon: Smooth(1.0), g_self: Smooth(0.0), g_duck: Smooth(1.0), g_rev: Smooth(0.0),
-        hp: Biquad::highpass(FS, 90.0), dn: Box::new(Denoiser::new()), open: false, lev: Leveler::new(TARGET_LUFS),
+        hp: Biquad::highpass(FS, 90.0), dn: Box::new(Denoiser::new()), ec: Box::new(Echo::new()), route: 0.0, open: false, talking: false, lev: Leveler::new(TARGET_LUFS),
         chain: [VoiceChain::new(), VoiceChain::new()], act: 0, xf: 1.0, pending: None,
         rev: Reverb::new(), rev_tail: 0,
         slots: [const { None }; SLOTS], music: None,
@@ -170,6 +182,19 @@ impl Mixer {
         self.xf = 0.0;
     }
 
+    /// Weg vom Kopfhörersignal bis zurück ans Mikrofon, wie ihn Geräte und Verbindungen melden (Samples).
+    /// Vor jedem Block aufrufen; daraus folgen Echo-Entfernung und die Lage der Musik für die anderen.
+    pub fn set_route(&mut self, samples: f32) {
+        self.route = samples.max(0.0);
+        self.meters.route_us.store((self.route / FS * 1e6) as u32, Relaxed);
+    }
+    /// Gelernter Stand der Echo-Entfernung zum Aufheben zwischen zwei Starts (None: noch nichts gelernt)
+    pub fn echo_state(&self) -> Option<Vec<f32>> { self.ec.save() }
+    /// Gespeicherten Stand übernehmen (None oder unpassend: neu lernen). Nur aufrufen, solange kein Gerät läuft.
+    pub fn set_echo_state(&mut self, s: Option<&[f32]>) { if !s.is_some_and(|s| self.ec.load(s)) { self.ec.reset() } }
+    /// Gesamter Weg Kopfhörer → Mikrofon inklusive gemessener Korrektur (Samples)
+    fn path(&self) -> f32 { (self.route + self.s.sync).max(0.0) }
+
     /// `mic` mono, `out` mono (virtuelles Kabel), `mon` Stereo (Kopfhörer). Höchstens MAX_BLOCK Frames.
     pub fn render(&mut self, mic: &[f32], out: &mut [f32], mon: &mut [[f32; 2]]) {
         no_denormals();
@@ -191,9 +216,15 @@ impl Mixer {
             }
         }
 
-        // Musik im Mix für die anderen um Hörweg plus Effektlaufzeit verzögern
-        let want = (self.s.sync + (self.chain[self.act].params().latency() + self.voice_latency()) as f32).clamp(0.0, (DELAY - MAX_BLOCK) as f32);
-        if self.sync_fade >= 1.0 && (want - self.sync_cur).abs() >= 1.0 { self.sync_next = want; self.sync_fade = 0.0; }
+        // Die Stimme wartet nie. Damit Gesang bei den anderen genau auf der Stelle im Lied liegt, die man
+        // gehört hat, liegt das Lied für die anderen um den Weg Ohr → Mikrofon plus Verarbeitung später;
+        // im eigenen Kopfhörer läuft es entsprechend voraus.
+        let path = self.path();
+        // Begrenzer vor dem Kopfhörer zählt mit: auch er hält das Lied kurz zurück, bevor man es hört
+        let want = (path + (LOOKAHEAD + self.chain[self.act].params().latency() + self.voice_latency()) as f32).clamp(0.0, (DELAY - MAX_BLOCK) as f32);
+        if self.sync_fade >= 1.0 && (want - self.sync_cur).abs() >= 48.0 { self.sync_next = want; self.sync_fade = 0.0; }
+        // Echo-Entfernung: bekannten Weg vorab ausgleichen
+        self.ec.set_known_delay(path as usize);
 
         let (t_mic, t_mus, t_snd, t_mon) = (if self.s.mic_mute { 0.0 } else { db_to_lin(self.s.mic_db) }, db_to_lin(self.s.music_db), db_to_lin(self.s.sounds_db), db_to_lin(self.s.monitor_db));
         let t_self = self.s.self_listen as u8 as f32;
@@ -205,10 +236,17 @@ impl Mixer {
             pk_mic = pk_mic.max(raw.abs());
             let test = match &mut self.calib { Some(c) => Some(c.tick(raw)), None => None };
 
-            // Stimme
-            let x = self.hp.run(raw);
+            // Stimme: erst das Echo des eigenen Kopfhörers heraus (ohne Wartezeit), dann der Rest
+            // Nicht lernen, solange man beim Mithören spricht oder die Kopfhörermuschel zum Messen am Mikrofon liegt
+            let a = if self.s.echo {
+                self.ec.talk = if test.is_some() || (self.s.self_listen && self.talking) { 0.0 } else { 1.0 };
+                self.ec.run(raw)
+            } else { raw };
+            let x = self.hp.run(a);
             let (x, open) = if self.s.gate { let y = self.dn.run(x); (y, self.dn.is_open()) } else { (x, true) };
             self.open = open;
+            // Sprecherkennung fürs Mithören auch bei ausgeschaltetem Störfilter (dessen Ausgang bleibt dann ungenutzt)
+            self.talking = if self.s.gate { open } else if self.s.self_listen && self.s.echo { self.dn.run(x); self.dn.is_open() } else { false };
             let x = self.lev.run(x, open);
             let mut y = self.chain[self.act].run(x, open);
             if self.xf < 1.0 {
@@ -261,10 +299,18 @@ impl Mixer {
             let gself = self.g_self.to(t_self);
             let t = test.unwrap_or(0.0);
             let k = if test.is_some() { 0.0 } else { gmon };
-            mon[i] = self.lim_mon.run([(m[0] * d + s[0] + self.bus_p[i * 2] + y * gself) * k + t, (m[1] * d + s[1] + self.bus_p[i * 2 + 1] + y * gself) * k + t]);
+            // Kopfhörer: normal Musik in Stereo und Sounds. Als Spiegel genau der Mix der anderen (mono, mit der
+            // eigenen Stimme samt Effekt und Hall); nur das Lied kommt ohne Versatz, damit man im Takt singt.
+            let mirror = y + (m[0] + m[1]) * 0.5 * d + (s[0] + s[1]) * 0.5;
+            let l = (m[0] * d + s[0]) * (1.0 - gself) + mirror * gself + self.bus_p[i * 2];
+            let r = (m[1] * d + s[1]) * (1.0 - gself) + mirror * gself + self.bus_p[i * 2 + 1];
+            mon[i] = self.lim_mon.run([l * k + t, r * k + t]);
+            if self.s.echo { self.ec.reference(mon[i]) }
         }
         if self.calib.as_ref().is_some_and(|c| c.done()) {
-            if let Some(c) = self.calib.take() {
+            if let Some(mut c) = self.calib.take() {
+                // Das Messsignal läuft wie alles im Kopfhörer durch den Begrenzer; der Rest des Wegs ist bekannt
+                c.route = self.route + LOOKAHEAD as f32;
                 if let Err(rtrb::PushError::Full(e)) = self.ev.push(Event::Calibrated(c)) { std::mem::forget(e); }
             }
         }

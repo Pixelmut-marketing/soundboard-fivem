@@ -9,8 +9,8 @@ export struct Edit { id: int, name: string, page: string, key: string, db: float
 // kind: Nummer der mitgelieferten Stimme, -1 = eigene
 export struct Voice { index: int, kind: int, name: string, note: string, key: string, builtin: bool, pitch: float, formant: float, low: float, high: float, drive: float, presence: float,
     noise: float, squelch: float, rotor: float, compress: float, gain: float, body: float, horn: float }
-export struct Mix { mic: float, music: float, sounds: float, monitor: float, reverb: float, size: float, self-listen: bool, gate: bool, auto: bool, duck: bool, light: bool, tray: bool }
-export struct Setup { cable: string, mic: string, head: string, problem: string, sync: string, tools: bool, recording: bool, calibrating: bool, has-rec: bool, key-stop: string, key-mute: string, key-music: string }
+export struct Mix { mic: float, music: float, sounds: float, monitor: float, reverb: float, size: float, self-listen: bool, echo: bool, gate: bool, auto: bool, duck: bool, light: bool, tray: bool }
+export struct Setup { cable: string, mic: string, head: string, problem: string, sync: string, sync-ok: bool, measured: bool, tools: bool, recording: bool, calibrating: bool, has-rec: bool, key-stop: string, key-mute: string, key-music: string }
 
 // Kleine Überschrift einer Spalte, gesperrt gesetzt
 component Cap inherits Txt {
@@ -308,7 +308,7 @@ export component AppWindow inherits Window {
                     VerticalLayout { alignment: center; Btn { icon: "setup"; text: "Feinabstimmung"; clicked => { root.tuning = true; } } }
                 }
                 Txt { height: 22px; font-size: 13px; color: T.dim; text: root.voice.note; }
-                Rectangle { height: 10px; }
+                Rectangle { height: 6px; }
                 Rectangle {
                     // so hoch wie die Stimmen, bei vielen eigenen Stimmen scrollbar
                     preferred-height: ceil(root.presets.length / 2) * 48px;
@@ -329,10 +329,10 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
-                Rectangle { height: 14px; }
+                Rectangle { height: 6px; }
                 // Die zwei Regler, die bei dieser Stimme am meisten bewirken
                 VerticalLayout {
-                    height: 96px; spacing: 4px;
+                    height: 92px; spacing: 4px;
                     if root.kind == 0: Txt { height: 92px; font-size: 13px; color: T.faint; wrap: word-wrap; vertical-alignment: top;
                         text: "Deine echte Stimme, ohne Effekt. Für eine andere Stimme klickst du oben einfach eine an."; }
                     if root.kind < 0 || (root.kind >= 1 && root.kind <= 3): Fader { label: "Tonhöhe"; lo: -12; hi: 12; unit: " HT"; sign: true; zero: "normal"; value: root.voice.pitch; moved(v) => { root.param("pitch", v); } }
@@ -346,10 +346,17 @@ export component AppWindow inherits Window {
                 }
                 Rectangle { vertical-stretch: 1; min-height: 8px; }
                 Rectangle { height: 1px; background: T.line; }
-                Rectangle { height: 8px; }
+                Rectangle { height: 6px; }
                 Fader { label: "Lautstärke deiner Stimme"; lo: -18; hi: 12; unit: " dB"; sign: true; zero: "0 dB"; value: root.mix.mic; level: root.lv-voice; moved(v) => { root.level("mic", v); } }
                 Switch { text: "Nebengeräusche herausfiltern"; on: root.mix.gate; toggled => { root.toggle("gate"); } }
                 Switch { text: "Mich selbst hören"; on: root.mix.self-listen; toggled => { root.toggle("self"); } }
+                Txt { height: 16px; font-size: 12px; color: T.faint; vertical-alignment: top;
+                    text: root.mix.self-listen ? "Genau so, wie die anderen dich hören" : "Aus: nur Musik und Sounds im Kopfhörer"; }
+                HorizontalLayout {
+                    height: 34px; spacing: 10px;
+                    Btn { framed: true; icon: "play"; text: root.setup.recording ? "Sprich jetzt …" : "Probehören"; enabled: !root.setup.recording; clicked => { root.action("probe"); } }
+                    Txt { horizontal-stretch: 1; font-size: 12px; color: T.faint; wrap: word-wrap; text: "5 Sekunden sprechen, dann zurückhören"; }
+                }
             }
             Rectangle { width: 1px; background: T.line; }
 
@@ -618,20 +625,21 @@ export component AppWindow inherits Window {
                     info: "Hier hörst du Musik und Sounds. Keine Lautsprecher verwenden, sonst landet die Musik doppelt im Mikrofon.";
                     DevList { items: root.heads; empty: "Kein Kopfhörer gefunden"; pick(i) => { root.device("h", i); } }
                     Fader { label: "Lautstärke im Kopfhörer"; lo: -30; hi: 6; unit: " dB"; sign: true; zero: "0 dB"; value: root.mix.monitor; moved(v) => { root.level("monitor", v); } }
+                    Switch { text: "Musik aus dem Kopfhörer, die ins Mikrofon dringt, herausrechnen"; on: root.mix.echo; toggled => { root.toggle("echo"); } }
                 }
                 Step {
                     n: 4; title: "Testaufnahme"; state: root.setup.recording ? "läuft" : root.setup.has-rec ? "fertig" : ""; ok: root.setup.has-rec;
-                    info: "Nimmt 8 Sekunden genau das auf, was die anderen hören, und spielt es nur dir vor.";
+                    info: "Nimmt 8 Sekunden genau das auf, was die anderen hören, und spielt es nur dir vor. Kürzer geht es jederzeit mit „Probehören“ bei der Stimme.";
                     HorizontalLayout { alignment: start; spacing: 8px;
                         Btn { framed: true; text: root.setup.recording ? "Aufnahme läuft …" : "Aufnehmen"; enabled: !root.setup.recording; clicked => { root.action("record"); } }
                         if root.setup.has-rec: Btn { framed: true; text: "Als WAV sichern"; clicked => { root.action("save-rec"); } } }
                 }
                 Step {
-                    n: 5; title: "Takt-Ausgleich für Karaoke"; state: root.setup.sync; ok: root.setup.sync != "nicht gemessen";
-                    info: "Halte eine Kopfhörermuschel ans Mikrofon und starte die Messung. Danach liegt dein Gesang für die anderen genau auf der Musik.";
+                    n: 5; title: "Takt für Karaoke"; state: root.setup.sync; ok: root.setup.sync-ok;
+                    info: "Läuft von selbst. Deine Stimme geht ohne Wartezeit raus. Das Lied liegt für die anderen um genau die Zeit später, die der Ton vom Kopfhörer bis zurück ins Mikrofon braucht, so landet dein Gesang auf derselben Stelle. Passt es trotzdem nicht ganz, halte eine Kopfhörermuschel ans Mikrofon und miss nach.";
                     HorizontalLayout { alignment: start; spacing: 8px;
-                        Btn { framed: true; text: root.setup.calibrating ? "Messung läuft …" : "Messen"; enabled: !root.setup.calibrating; clicked => { root.action("calibrate"); } }
-                        if root.setup.sync != "nicht gemessen": Btn { framed: true; text: "Verwerfen"; clicked => { root.action("clear-sync"); } } }
+                        Btn { framed: true; text: root.setup.calibrating ? "Messung läuft …" : "Nachmessen"; enabled: !root.setup.calibrating && root.setup.sync-ok; clicked => { root.action("calibrate"); } }
+                        if root.setup.measured: Btn { framed: true; text: "Messung verwerfen"; clicked => { root.action("clear-sync"); } } }
                 }
                 Step {
                     n: 6; title: "Links"; state: root.setup.tools ? "bereit" : "nicht geladen"; ok: root.setup.tools;

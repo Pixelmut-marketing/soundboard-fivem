@@ -1,7 +1,16 @@
 //! Geräteanbindung. Das virtuelle Kabel gibt den Takt vor, Mikrofon und Kopfhörer werden angeglichen.
 use cpal::{Device, FromSample, SampleFormat, SizedSample, Stream, StreamConfig, traits::{DeviceTrait, HostTrait, StreamTrait}};
 use engine::{RATE, link::{LinkRx, LinkStats, LinkTx, link}, mixer::{MAX_BLOCK, Mixer}, resample::Resampler};
-use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::*}};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU32, Ordering::*}};
+
+/// Gerätelaufzeiten, wie sie die Geräte selbst melden (Mikrosekunden, geglättet)
+#[derive(Default)]
+pub struct DeviceDelay { pub mic: AtomicU32, pub head: AtomicU32 }
+fn smooth_store(a: &AtomicU32, us: f64) {
+    let old = a.load(Relaxed) as f64;
+    let new = if old == 0.0 { us } else { old + (us - old) / 32.0 };
+    a.store(new.clamp(0.0, 1e6) as u32, Relaxed);
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dev { pub id: String, pub name: String }
@@ -35,10 +44,17 @@ pub struct Running { pub mic: Option<String>, pub headphones: Option<String>, pu
 pub struct Io { _streams: Vec<Stream>, pub broken: Arc<AtomicBool>, pub stats: Vec<Arc<LinkStats>>, pub running: Running }
 
 struct Master { mixer: Arc<Mutex<Mixer>>, mic: Option<LinkRx<1>>, mon: Option<LinkTx<2>>,
+    /// Laufzeiten für den Weg Kopfhörer → Mikrofon: Geräte und Verbindung zum Kopfhörer
+    dev: Arc<DeviceDelay>, head_link: Option<Arc<LinkStats>>,
     mic_f: Vec<[f32; 1]>, mic_b: Vec<f32>, out_b: Vec<f32>, mon_b: Vec<[f32; 2]>, pos: usize, len: usize }
 impl Master {
-    fn new(mixer: Arc<Mutex<Mixer>>, mic: Option<LinkRx<1>>, mon: Option<LinkTx<2>>) -> Self {
-        Self { mixer, mic, mon, mic_f: vec![[0.0]; MAX_BLOCK], mic_b: vec![0.0; MAX_BLOCK], out_b: vec![0.0; MAX_BLOCK], mon_b: vec![[0.0; 2]; MAX_BLOCK], pos: 0, len: 0 }
+    fn new(mixer: Arc<Mutex<Mixer>>, mic: Option<LinkRx<1>>, mon: Option<LinkTx<2>>, dev: Arc<DeviceDelay>, head_link: Option<Arc<LinkStats>>) -> Self {
+        Self { mixer, mic, mon, dev, head_link, mic_f: vec![[0.0]; MAX_BLOCK], mic_b: vec![0.0; MAX_BLOCK], out_b: vec![0.0; MAX_BLOCK], mon_b: vec![[0.0; 2]; MAX_BLOCK], pos: 0, len: 0 }
+    }
+    /// Weg vom Kopfhörersignal bis zurück ans Mikrofon in Samples (48 kHz), aus allem, was Geräte und Verbindungen melden
+    fn route(&self) -> f32 {
+        let us = (self.dev.mic.load(Relaxed) + self.dev.head.load(Relaxed)) as f32;
+        us * RATE as f32 / 1e6 + self.mic.as_ref().map_or(0.0, |m| m.stats.delay()) + self.head_link.as_ref().map_or(0.0, |l| l.delay())
     }
     fn block(&mut self, n: usize) {
         let n = n.clamp(1, MAX_BLOCK);
@@ -46,8 +62,9 @@ impl Master {
             Some(m) => { m.read(&mut self.mic_f[..n]); for (a, b) in self.mic_b.iter_mut().zip(&self.mic_f[..n]) { *a = b[0] } }
             None => self.mic_b[..n].fill(0.0),
         }
+        let route = self.route();
         match self.mixer.try_lock() {
-            Ok(mut m) => m.render(&self.mic_b[..n], &mut self.out_b[..n], &mut self.mon_b[..n]),
+            Ok(mut m) => { m.set_route(route); m.render(&self.mic_b[..n], &mut self.out_b[..n], &mut self.mon_b[..n]) }
             Err(_) => { self.out_b[..n].fill(0.0); self.mon_b[..n].fill([0.0; 2]); }
         }
         if let Some(t) = &mut self.mon { for f in &self.mon_b[..n] { t.push(*f) } }
@@ -66,10 +83,16 @@ impl Master {
 
 fn to_any<T: SizedSample + FromSample<f32>>(v: f32) -> T { T::from_sample(v.clamp(-1.0, 1.0)) }
 
-fn out_stream<T: SizedSample + FromSample<f32> + Send + 'static>(d: &Device, c: StreamConfig, mut fill: impl FnMut(usize, &mut dyn FnMut([f32; 2])) + Send + 'static, broken: Arc<AtomicBool>) -> Result<Stream, cpal::Error> {
+fn out_stream<T: SizedSample + FromSample<f32> + Send + 'static>(d: &Device, c: StreamConfig, mut fill: impl FnMut(usize, &mut dyn FnMut([f32; 2])) + Send + 'static, broken: Arc<AtomicBool>, lat: Option<Arc<DeviceDelay>>) -> Result<Stream, cpal::Error> {
     let ch = c.channels as usize;
-    d.build_output_stream::<T, _, _>(c, move |data: &mut [T], _: &_| {
+    let rate = c.sample_rate as f64;
+    d.build_output_stream::<T, _, _>(c, move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
         let frames = data.len() / ch;
+        if let Some(l) = &lat {
+            // Bis der Block im Ohr ist: Vorrat im Gerät, im Mittel plus halber Block
+            let t = info.timestamp();
+            smooth_store(&l.head, t.playback.saturating_duration_since(t.callback).as_secs_f64() * 1e6 + frames as f64 / 2.0 / rate * 1e6);
+        }
         let mut it = data.chunks_exact_mut(ch);
         fill(frames, &mut |f| {
             let Some(o) = it.next() else { return };
@@ -85,20 +108,26 @@ fn on_error(e: cpal::Error, broken: &AtomicBool) {
     use cpal::ErrorKind::*;
     if !matches!(e.kind(), Xrun | RealtimeDenied | DeviceChanged) { broken.store(true, Release) }
 }
-fn build_out(d: &Device, fill: impl FnMut(usize, &mut dyn FnMut([f32; 2])) + Send + 'static, broken: &Arc<AtomicBool>) -> Result<Stream, cpal::Error> {
+/// `lat`: beim Kopfhörer die Gerätelaufzeit mitschreiben
+fn build_out(d: &Device, fill: impl FnMut(usize, &mut dyn FnMut([f32; 2])) + Send + 'static, broken: &Arc<AtomicBool>, lat: Option<Arc<DeviceDelay>>) -> Result<Stream, cpal::Error> {
     let s = d.default_output_config()?;
     let (f, c): (_, StreamConfig) = (s.sample_format(), s.into());
     let b = broken.clone();
     match f {
-        SampleFormat::F32 => out_stream::<f32>(d, c, fill, b),
-        SampleFormat::I16 => out_stream::<i16>(d, c, fill, b),
-        SampleFormat::I32 => out_stream::<i32>(d, c, fill, b),
-        _ => out_stream::<f32>(d, c, fill, b),
+        SampleFormat::F32 => out_stream::<f32>(d, c, fill, b, lat),
+        SampleFormat::I16 => out_stream::<i16>(d, c, fill, b, lat),
+        SampleFormat::I32 => out_stream::<i32>(d, c, fill, b, lat),
+        _ => out_stream::<f32>(d, c, fill, b, lat),
     }
 }
-fn in_stream<T: SizedSample + Send + 'static>(d: &Device, c: StreamConfig, mut tx: LinkTx<1>, broken: Arc<AtomicBool>) -> Result<Stream, cpal::Error> where f32: FromSample<T> {
+fn in_stream<T: SizedSample + Send + 'static>(d: &Device, c: StreamConfig, mut tx: LinkTx<1>, broken: Arc<AtomicBool>, lat: Arc<DeviceDelay>) -> Result<Stream, cpal::Error> where f32: FromSample<T> {
     let ch = c.channels as usize;
-    d.build_input_stream::<T, _, _>(c, move |data: &[T], _: &_| {
+    let rate = c.sample_rate as f64;
+    d.build_input_stream::<T, _, _>(c, move |data: &[T], info: &cpal::InputCallbackInfo| {
+        // Wie alt die Werte sind, wenn sie ankommen: der erste Wert des Blocks, im Mittel minus halber Block
+        let t = info.timestamp();
+        let frames = (data.len() / ch) as f64;
+        smooth_store(&lat.mic, (t.callback.saturating_duration_since(t.capture).as_secs_f64() * 1e6 - frames / 2.0 / rate * 1e6).max(0.0));
         for f in data.chunks_exact(ch) {
             // Manche Geräte liefern das Mikrofon nur auf einem Kanal, daher der lautere der ersten beiden
             let a = f32::from_sample_(f[0]);
@@ -111,6 +140,7 @@ fn in_stream<T: SizedSample + Send + 'static>(d: &Device, c: StreamConfig, mut t
 /// Startet alle drei Geräte. Fehlt eines, läuft der Rest trotzdem.
 pub fn start(mixer: Arc<Mutex<Mixer>>, mic: &Option<String>, head: &Option<String>, cable: &Option<String>) -> Io {
     let broken = Arc::new(AtomicBool::new(false));
+    let dev = Arc::new(DeviceDelay::default());
     let mut io = Io { _streams: vec![], broken: broken.clone(), stats: vec![], running: Running::default() };
     let mut problems = Vec::new();
 
@@ -121,9 +151,9 @@ pub fn start(mixer: Arc<Mutex<Mixer>>, mic: &Option<String>, head: &Option<Strin
                 let (tx, rx) = link::<1>(rate, RATE, 14.0);
                 let (f, c): (_, StreamConfig) = (s.sample_format(), s.into());
                 let st = match f {
-                    SampleFormat::I16 => in_stream::<i16>(&d, c, tx, broken.clone()),
-                    SampleFormat::I32 => in_stream::<i32>(&d, c, tx, broken.clone()),
-                    _ => in_stream::<f32>(&d, c, tx, broken.clone()),
+                    SampleFormat::I16 => in_stream::<i16>(&d, c, tx, broken.clone(), dev.clone()),
+                    SampleFormat::I32 => in_stream::<i32>(&d, c, tx, broken.clone(), dev.clone()),
+                    _ => in_stream::<f32>(&d, c, tx, broken.clone(), dev.clone()),
                 };
                 match st.and_then(|s| s.play().map(|_| s)) {
                     Ok(s) => { io._streams.push(s); io.running.mic = Some(d.to_string()); io.stats.push(rx.stats.clone()); Some(rx) }
@@ -143,9 +173,10 @@ pub fn start(mixer: Arc<Mutex<Mixer>>, mic: &Option<String>, head: &Option<Strin
         let crate_ = cd.default_output_config().map(|c| c.sample_rate()).unwrap_or(RATE);
         let mon = hd.as_ref().zip(hrate).map(|(d, r)| (d, link::<2>(RATE, r, 14.0)));
         let (mon_tx, mon_rx) = match mon { Some((d, (t, r))) => (Some(t), Some((d, r))), None => (None, None) };
-        let mut m = Master::new(mixer, mic_rx, mon_tx);
+        let head_link = mon_rx.as_ref().map(|(_, r)| r.stats.clone());
+        let mut m = Master::new(mixer, mic_rx, mon_tx, dev.clone(), head_link);
         let res = if crate_ == RATE {
-            build_out(&cd, move |n, put| for i in 0..n { let (o, _) = m.frame(n - i); put([o, o]) }, &broken)
+            build_out(&cd, move |n, put| for i in 0..n { let (o, _) = m.frame(n - i); put([o, o]) }, &broken, None)
         } else {
             let k = RATE as f64 / crate_ as f64;
             let mut rs: Resampler<1> = Resampler::new(32, k);
@@ -153,7 +184,7 @@ pub fn start(mixer: Arc<Mutex<Mixer>>, mic: &Option<String>, head: &Option<Strin
                 let left = (((n - i) as f64 * k) as usize).max(1);
                 let o = rs.next(k, || Some([m.frame(left).0])).unwrap_or([0.0])[0];
                 put([o, o])
-            }, &broken)
+            }, &broken, None)
         };
         match res.and_then(|s| s.play().map(|_| s)) {
             Ok(s) => { io._streams.push(s); io.running.cable = Some(cd.to_string()); }
@@ -170,7 +201,7 @@ pub fn start(mixer: Arc<Mutex<Mixer>>, mic: &Option<String>, head: &Option<Strin
                     for f in &buf[..k] { put(*f) }
                     left -= k;
                 }
-            }, &broken);
+            }, &broken, Some(dev.clone()));
             match res.and_then(|s| s.play().map(|_| s)) {
                 Ok(s) => { io._streams.push(s); io.running.headphones = Some(d.to_string()); }
                 Err(e) => problems.push(format!("Kopfhörer: {e}")),
@@ -178,7 +209,7 @@ pub fn start(mixer: Arc<Mutex<Mixer>>, mic: &Option<String>, head: &Option<Strin
         }
     } else if let (Some(d), Some(r)) = (hd, hrate) {
         // Ohne Kabel gibt der Kopfhörer den Takt vor, damit Vorhören trotzdem geht
-        let mut m = Master::new(mixer, mic_rx, None);
+        let mut m = Master::new(mixer, mic_rx, None, dev.clone(), None);
         let k = RATE as f64 / r as f64;
         let mut rs: Resampler<2> = Resampler::new(32, k);
         let res = build_out(&d, move |n, put| for i in 0..n {
@@ -187,7 +218,7 @@ pub fn start(mixer: Arc<Mutex<Mixer>>, mic: &Option<String>, head: &Option<Strin
                 let left = (((n - i) as f64 * k) as usize).max(1);
                 put(rs.next(k, || Some(m.frame(left).1)).unwrap_or([0.0; 2]))
             }
-        }, &broken);
+        }, &broken, Some(dev.clone()));
         match res.and_then(|s| s.play().map(|_| s)) {
             Ok(s) => { io._streams.push(s); io.running.headphones = Some(d.to_string()); }
             Err(e) => problems.push(format!("Kopfhörer: {e}")),
@@ -217,7 +248,7 @@ mod tests {
             let _ = h.cmd.push(Cmd::Settings(Settings { gate: false, auto_level: false, ..Default::default() }));
             let (mut tx, rx) = link::<1>(mic_rate, RATE, 14.0);
             let stats = rx.stats.clone();
-            let mut ma = Master::new(Arc::new(Mutex::new(m)), Some(rx), None);
+            let mut ma = Master::new(Arc::new(Mutex::new(m)), Some(rx), None, Arc::default(), None);
             let k = RATE as f64 / cable_rate as f64;
             let mut rs: Resampler<1> = Resampler::new(32, k);
             let (mut sent, mut y) = (0u64, Vec::new());

@@ -30,6 +30,32 @@ fn write_wav(p: &Path, data: &[f32]) {
 }
 fn rms(x: &[f32]) -> f32 { (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt() }
 
+/// Wortanfänge: wie viel der ersten 60 ms nach einer Pause durchkommt (dB, 0 = alles).
+/// `lag` ist die Laufzeit des Ausgangs gegenüber dem Eingang.
+fn onsets(input: &[f32], out: &[f32], off: usize, lag: usize) -> (usize, f32) {
+    let f = 480;
+    let e: Vec<f32> = input.chunks(f).map(|c| c.iter().map(|v| v * v).sum::<f32>() / f as f32).collect();
+    let peak = e.iter().cloned().fold(0f32, f32::max);
+    let (mut quiet, mut list) = (0, Vec::new());
+    for (i, v) in e.iter().enumerate() {
+        if *v < peak * 3e-3 { quiet += 1 } else { if quiet >= 12 { list.push(i * f) } quiet = 0 }
+    }
+    let n = (0.06 * FS) as usize;
+    let mut sum = 0f32;
+    for &o in &list {
+        let a: f32 = input[o.saturating_sub(f)..o + n].iter().map(|v| v * v).sum();
+        let b: f32 = out[off + o.saturating_sub(f) + lag..off + o + n + lag].iter().map(|v| v * v).sum();
+        sum += 10.0 * (b / a.max(1e-12)).log10();
+    }
+    (list.len(), sum / list.len().max(1) as f32)
+}
+fn best_lag(a: &[f32], b: &[f32]) -> usize {
+    (0..4000).step_by(8).max_by(|&x, &y| {
+        let c = |l: usize| a.iter().zip(&b[l..]).map(|(p, q)| p * q).sum::<f32>();
+        c(x).total_cmp(&c(y))
+    }).unwrap_or(0)
+}
+
 /// Stoß gegen den Tisch, Maus fällt aufs Pad, Maus schabt über den Tisch
 fn noises(len: usize) -> (Vec<f32>, Vec<(usize, usize)>) {
     let mut n = vec![0f32; len];
@@ -69,7 +95,22 @@ fn noises(len: usize) -> (Vec<f32>, Vec<(usize, usize)>) {
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let input = read_wav(Path::new(&a[1]));
+    let raw = read_wav(Path::new(&a[1]));
+    // Alle 1,5 s an der leisesten Stelle eine Pause von 0,6 s einfügen: viele Wortanfänge nach Stille
+    let mut input = Vec::new();
+    let mut at = 0;
+    while at < raw.len() {
+        let end = (at + (1.5 * FS) as usize).min(raw.len());
+        let cut = if end == raw.len() { end } else {
+            (end..(end + 24_000).min(raw.len())).step_by(240).min_by(|&x, &y| {
+                let e = |k: usize| raw[k..(k + 480).min(raw.len())].iter().map(|v| v * v).sum::<f32>();
+                e(x).total_cmp(&e(y))
+            }).unwrap_or(end)
+        };
+        input.extend(&raw[at..cut]);
+        if cut < raw.len() { input.extend(vec![0f32; (0.6 * FS) as usize]) }
+        at = cut;
+    }
     let dir = Path::new(&a[2]);
     std::fs::create_dir_all(dir).unwrap();
     // 1 s Störgeräusche allein, dann Sprache, dann wieder Störgeräusche
@@ -98,7 +139,10 @@ fn main() {
             let noise_out: f32 = quiet.iter().map(|&(s, e)| rms(&y[s..e.min(y.len())])).fold(0.0, f32::max);
             let noise_in: f32 = quiet.iter().map(|&(s, e)| rms(&with_noise[s..e])).fold(0.0, f32::max);
             let speech = rms(&y[pad..pad + input.len()]);
-            println!("{name:10} Filter {}: Sprache {:.3}, Störgeräusch ohne Sprache {:.4} (Eingang {:.4})", if gate { "an " } else { "aus" }, speech, noise_out, noise_in);
+            let lag = best_lag(&input[..input.len().min(10 * 48_000)], &y[pad..]);
+            let (k, onset) = onsets(&input, &y, pad, lag);
+            println!("{name:10} Filter {}: Sprache {:.3}, Störgeräusch ohne Sprache {:.4} (Eingang {:.4}), Laufzeit {:.1} ms, {k} Wortanfänge {:+.1} dB",
+                if gate { "an " } else { "aus" }, speech, noise_out, noise_in, lag as f32 / 48.0, onset);
             let file = if gate { format!("{name}.wav") } else { format!("{name}-ohne-filter.wav") };
             write_wav(&dir.join(file), &y);
         }

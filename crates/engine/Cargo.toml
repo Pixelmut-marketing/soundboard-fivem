@@ -5,5 +5,6 @@ edition = "2024"
 
 [dependencies]
 nnnoiseless = { version = "0.5.2", default-features = false }
+realfft = "3.5.1"
 rtrb = "0.4.1"
 symphonia = { version = "0.6.1", default-features = false, features = ["aac", "flac", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav"] }

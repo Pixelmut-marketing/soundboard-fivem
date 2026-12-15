@@ -270,40 +270,124 @@ fn takt_ausgleich_misst_richtig() {
     assert_eq!(c.analyse(), Err(CalibError::TooQuiet));
 }
 
-/// Musik (500 Hz Klick-Impuls) und Gesang (Echo der Musik mit Verzögerung) müssen im Ausgang zusammenfallen.
+/// Lage eines Tons im Signal: Zeitpunkt (in Samples), ab dem seine Stärke die Hälfte des Höchstwerts erreicht.
+/// Gleiches Fenster für alle Frequenzen, damit der Vergleich fair ist.
+fn tone_onset(x: &[f32], f: f32, from: usize, to: usize) -> Option<usize> {
+    let w = 480;
+    let amp: Vec<(usize, f32)> = (from..to.min(x.len() - w)).step_by(12).map(|t| (t + w / 2, tone(&x[t..t + w], f))).collect();
+    let max = amp.iter().map(|a| a.1).fold(0f32, f32::max);
+    if max < 1e-3 { return None }
+    amp.iter().find(|a| a.1 >= max * 0.5).map(|a| a.0)
+}
+
+/// Wer im Kopfhörer einen Schlag hört und genau dann singt, muss bei den anderen genau auf dem Schlag liegen.
+/// Die Stimme selbst wird dabei nie verzögert.
 #[test]
 fn gesang_liegt_auf_dem_takt() {
-    // Dritter Fall ist die Gegenprobe: ohne Ausgleich muss die Messung durchfallen
-    for (preset, sync_on) in [(VoiceParams::CLEAN, true), (VoiceParams::DARK, true), (VoiceParams::CLEAN, false)] {
-        let mut d = vec![0f32; 48_000 * 4 * 2];
-        for k in 1..7 { for i in 0..480 { let v = 0.8 * (TAU * 1000.0 * i as f32 / FS).sin() * (1.0 - i as f32 / 480.0); let p = (k * 24_000 + i) * 2; d[p] = v; d[p + 1] = v; } }
-        write_wav(&tmp("klick.wav"), 48_000, 2, &d);
-        decode::import(&tmp("klick.wav"), &tmp("klick.sbc")).unwrap();
+    let mut d = vec![0f32; 48_000 * 5 * 2];
+    for k in 1..9 { for i in 0..480 { let v = 0.8 * (TAU * 1000.0 * i as f32 / FS).sin() * (1.0 - i as f32 / 480.0); let p = (k * 24_000 + i) * 2; d[p] = v; d[p + 1] = v; } }
+    write_wav(&tmp("klick.wav"), 48_000, 2, &d);
+    decode::import(&tmp("klick.wav"), &tmp("klick.sbc")).unwrap();
+    // Letzter Fall ist die Gegenprobe: ohne bekannten Weg muss der Gesang zu spät liegen
+    for (name, preset, known, extra) in [("Klar", VoiceParams::CLEAN, true, 0.0), ("Dunkler", VoiceParams::DARK, true, 0.0),
+                                          ("Klar, Messung korrigiert", VoiceParams::CLEAN, true, 700.0), ("Klar, Weg unbekannt", VoiceParams::CLEAN, false, 0.0)] {
         let (mut m, mut h) = mixer();
-        let delay = 3600usize; // 75 ms Hörweg und Mikrofonweg
-        let _ = h.cmd.push(Cmd::Settings(Settings { sync: if sync_on { delay as f32 } else { 0.0 }, gate: false, auto_level: false, music_db: 0.0, ..Default::default() }));
+        let route = 3600.0; // 75 ms vom Kopfhörersignal bis zurück ans Mikrofon, wie die Geräte melden
+        let delay = (route + extra) as usize; // tatsächlicher Weg (die Messung hat `extra` mehr gefunden)
+        let _ = h.cmd.push(Cmd::Settings(Settings { sync: if known { extra } else { 0.0 }, gate: false, auto_level: false, music_db: 0.0, ..Default::default() }));
         let _ = h.cmd.push(Cmd::Preset(preset));
         let st = Streamer::start();
         let _ = h.cmd.push(Cmd::PlayMusic(st.open(1, &tmp("klick.sbc"), None, 0, 1.0, 0.0).unwrap()));
         std::thread::sleep(std::time::Duration::from_millis(30));
-        let (mut mon_hist, mut out_all) = (vec![0f32; 0], vec![0f32; 0]);
-        for b in 0..(48_000 * 4 / 240) {
-            // Stimme spielt exakt, was im Kopfhörer zu hören war, um `delay` später
-            let mic: Vec<f32> = (0..240).map(|i| { let t = b * 240 + i; if t >= delay { mon_hist.get(t - delay).copied().unwrap_or(0.0) } else { 0.0 } }).collect();
+        let (mut heard, mut out_all, mut sing) = (vec![0f32; 0], vec![0f32; 0], None::<usize>);
+        for b in 0..(48_000 * 5 / 240) {
+            if known { m.set_route(route) } else { m.set_route(0.0) }
+            // Sänger: hört er einen Schlag, singt er sofort einen eigenen Ton (300 Hz, gleiche Hüllkurve wie der Schlag)
+            let mic: Vec<f32> = (0..240).map(|i| {
+                let t = b * 240 + i;
+                if t >= delay + 1 {
+                    let (p, q) = (heard.get(t - delay - 1).copied().unwrap_or(0.0), heard.get(t - delay).copied().unwrap_or(0.0));
+                    if q.abs() > 0.2 && sing.is_none_or(|s| t - s > 12_000) && p.abs() <= 0.2 { sing = Some(t) }
+                }
+                match sing { Some(s) if t - s < 480 => 0.5 * (TAU * 300.0 * (t - s) as f32 / FS).sin() * (1.0 - (t - s) as f32 / 480.0), _ => 0.0 }
+            }).collect();
             let (mut o, mut mo) = ([0f32; 240], [[0f32; 2]; 240]);
             m.render(&mic, &mut o, &mut mo);
-            mon_hist.extend(mo.iter().map(|v| v[0]));
+            heard.extend(mo.iter().map(|v| v[0]));
             out_all.extend(o);
             std::thread::sleep(std::time::Duration::from_millis(5)); // Echtzeit, sonst kommt der Nachschub nicht mit
         }
-        // Energie um den 4. Schlag: Musik und Gesang müssen in einem Fenster liegen
-        let beat = 4 * 24_000 + delay + preset.latency();
-        let w = |a: usize, b: usize| out_all[a..b].iter().map(|v| v * v).sum::<f32>();
-        let near = w(beat - 480, beat + 1200);
-        let all = w(beat - 12_000, beat + 12_000);
-        println!("Anteil der Energie im Schlagfenster: {:.1} %", near / all * 100.0);
-        if sync_on { assert!(near / all > 0.97) } else { assert!(near / all < 0.9) }
+        // Schläge 4 bis 7: Abstand zwischen Schlag und Gesang bei den anderen
+        let mut offs = Vec::new();
+        for k in 4..8 {
+            let beat = k * 24_000;
+            let sung = 300.0 * 2f32.powf(preset.pitch / 12.0); // so hoch kommt der Gesang nach dem Stimmeffekt heraus
+            let (Some(a), Some(v)) = (tone_onset(&out_all, 1000.0, beat, beat + 9000), tone_onset(&out_all, sung, beat, beat + 12_000)) else { panic!("{name}: Schlag {k} fehlt") };
+            offs.push((v as f32 - a as f32) / 48.0);
+        }
+        println!("{name}: Gesang liegt {:?} ms neben dem Schlag", offs.iter().map(|v| (v * 10.0).round() / 10.0).collect::<Vec<_>>());
+        // Mit Tonhöhen-Effekt kann ein Einsatz um eine Schwingung wandern (hier 4 ms), hörbar wird es erst ab etwa 20 ms
+        let tol = if preset.pitch != 0.0 { 1000.0 / (300.0 * 2f32.powf(preset.pitch / 12.0)) + 1.0 } else { 1.5 };
+        if known { assert!(offs.iter().all(|v| v.abs() < tol), "{name}: Gesang liegt daneben") } else { assert!(offs.iter().all(|v| *v > 50.0)) }
     }
+}
+
+/// Die eigene Stimme kommt ohne Wartezeit durch: nur der Begrenzer (2 ms) und, wenn an, RNNoise (20 ms).
+#[test]
+fn stimme_kommt_sofort() {
+    assert_eq!(engine::denoise::LATENCY, 960);
+    for echo in [false, true] {
+        let (mut m, mut h) = mixer();
+        let _ = h.cmd.push(Cmd::Settings(Settings { gate: false, auto_level: false, echo, music_db: 0.0, ..Default::default() }));
+        // Ton im Kopfhörer, damit die Echo-Entfernung arbeitet
+        let st = Streamer::start();
+        if echo {
+            let d: Vec<f32> = (0..48_000 * 4 * 2).map(|i| 0.2 * (TAU * 523.0 * (i / 2) as f32 / FS).sin()).collect();
+            write_wav(&tmp("ton.wav"), 48_000, 2, &d);
+            decode::import(&tmp("ton.wav"), &tmp("ton.sbc")).unwrap();
+            let _ = h.cmd.push(Cmd::PlayMusic(st.open(2, &tmp("ton.sbc"), None, 0, 1.0, 0.0).unwrap()));
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        let x = talk(150.0, 3.0);
+        let mut out = Vec::new();
+        for (b, c) in x.chunks_exact(240).enumerate() {
+            m.set_route(2400.0);
+            let (mut o, mut mo) = ([0f32; 240], [[0f32; 2]; 240]);
+            m.render(c, &mut o, &mut mo);
+            out.extend(o);
+            if echo && b % 4 == 0 { std::thread::sleep(std::time::Duration::from_millis(5)) }
+        }
+        // Musik herausrechnen: nur der Stimmanteil zählt (Ton 523 Hz ist im Ausgang verzögert enthalten)
+        let (a, b) = (48_000, 3 * 48_000 - 2000);
+        let lag = (0..400).max_by(|&p, &q| {
+            let c = |l: usize| (a..b).map(|i| out[i + l] * x[i]).sum::<f32>();
+            c(p).total_cmp(&c(q))
+        }).unwrap();
+        println!("Echo-Entfernung {}: Stimme kommt nach {lag} Samples ({:.1} ms)", if echo { "an " } else { "aus" }, lag as f32 / 48.0);
+        // Hochpass gegen Trittschall verschiebt die Phase um ein, zwei Samples
+        assert!(lag.abs_diff(engine::dynamics::LOOKAHEAD) <= 4);
+    }
+}
+
+/// Mithören als Spiegel: im Kopfhörer genau der Mix der anderen, nur das Lied ohne den Versatz.
+#[test]
+fn mithoeren_ist_ein_spiegel() {
+    let (mut m, mut h) = mixer();
+    let _ = h.cmd.push(Cmd::Settings(Settings { gate: false, auto_level: false, self_listen: true, echo: false, music_db: 0.0, ..Default::default() }));
+    let x = talk(150.0, 2.0);
+    let (mut out, mut mon) = (Vec::new(), Vec::new());
+    for c in x.chunks_exact(240) {
+        m.set_route(2400.0);
+        let (mut o, mut mo) = ([0f32; 240], [[0f32; 2]; 240]);
+        m.render(c, &mut o, &mut mo);
+        out.extend(o);
+        mon.extend(mo);
+    }
+    // ohne Musik ist der Spiegel genau das, was die anderen hören, auf beiden Ohren
+    let tail = 48_000..96_000 - 480;
+    let diff = tail.clone().map(|i| (mon[i][0] - out[i]).abs().max((mon[i][1] - out[i]).abs())).fold(0f32, f32::max);
+    println!("Spiegel weicht höchstens {diff:.5} vom Mix der anderen ab");
+    assert!(diff < 0.01 && rms(&out[tail]) > 0.02);
 }
 
 #[test]
@@ -368,4 +452,196 @@ fn klar_bleibt_klar_nach_allen_effekten() {
     let diff: Vec<f32> = a[from..].iter().zip(&b[from..]).map(|(p, q)| p - q).collect();
     println!("Klar frisch {:.4}, Klar nach Effekten {:.4}, Unterschied {:.6}", rms(&a[from..]), rms(&b[from..]), rms(&diff));
     assert!(rms(&diff) < 1e-4 * rms(&a[from..]).max(1e-3));
+}
+
+/// Musikähnliches Stereo-Kopfhörersignal: Akkorde, Bass, Rauschteppich, Schlagzeug; links und rechts verschieden
+fn music(secs: f32, seed: u32) -> Vec<[f32; 2]> {
+    let mut r = seed;
+    let mut rnd = move || { r ^= r << 13; r ^= r >> 17; r ^= r << 5; r as i32 as f32 / 2_147_483_648.0 };
+    let mut hp = biquad::Biquad::highpass(FS, 2000.0);
+    let mut bed = [biquad::Biquad::lowpass(FS, 1200.0), biquad::Biquad::lowpass(FS, 4000.0)];
+    let chords = [[220.0f32, 277.2, 329.6], [196.0, 246.9, 293.7], [174.6, 220.0, 261.6], [246.9, 311.1, 370.0]];
+    (0..(secs * FS) as usize).map(|i| {
+        let t = i as f32 / FS;
+        let c = chords[(t * 2.0) as usize % 4];
+        let pad: f32 = c.iter().map(|f| (TAU * f * t).sin() + 0.3 * (TAU * 2.0 * f * t).sin()).sum::<f32>() * 0.04;
+        let bass = 0.12 * (TAU * c[0] * 0.5 * t).sin();
+        let beat = (t * 4.0).fract();
+        let drums = hp.run(rnd()) * 0.25 * (-beat * 30.0).exp();
+        let (a, b) = (bed[0].run(rnd()) * 0.08, bed[1].run(rnd()) * 0.05);
+        // Gitarre links, Flächen rechts, Bass und Schlagzeug in der Mitte
+        let gtr = 0.05 * (TAU * c[1] * 2.0 * t).sin() * (0.5 + 0.5 * (TAU * 3.0 * t).sin());
+        [bass + drums + pad * 0.6 + a + gtr, bass + drums + pad * 1.2 + b - gtr * 0.2]
+    }).collect()
+}
+/// Kopfhörer → Mikrofon: Umweg `delay`, Klangfärbung, zweite Reflexion; linkes Ohr näher am Mikrofon
+fn leak(x: &[[f32; 2]], delay: usize, gain: f32) -> Vec<f32> {
+    let mut lp = [biquad::Biquad::lowpass(FS, 3500.0), biquad::Biquad::lowpass(FS, 2500.0)];
+    let mut pk = biquad::Biquad::default();
+    pk.set_peak(FS, 900.0, 1.5, 6.0);
+    let mut y = vec![0f32; x.len()];
+    for i in delay + 150..x.len() {
+        let (l, r) = (x[i - delay], x[i - delay - 40]);
+        y[i] = (pk.run(lp[0].run(l[0])) + 0.35 * lp[1].run(r[1])) * gain + x[i - delay - 150][0] * gain * 0.3;
+    }
+    y
+}
+/// Sprechähnlich: Vokal mit wandernder Tonhöhe, in Silben an und aus
+fn talk(f0: f32, secs: f32) -> Vec<f32> {
+    let mut f = [biquad::Biquad::default(); 2];
+    f[0].set_peak(FS, 700.0, 4.0, 24.0); f[1].set_peak(FS, 1200.0, 5.0, 18.0);
+    let mut lp = biquad::Biquad::lowpass(FS, 1800.0);
+    let mut ph = 0.0;
+    (0..(secs * FS) as usize).map(|i| {
+        let t = i as f32 / FS;
+        ph += f0 * (1.0 + 0.12 * (TAU * 0.7 * t).sin() + 0.04 * (TAU * 5.0 * t).sin()) / FS;
+        let x = if ph >= 1.0 { ph -= 1.0; 1.0 } else { 0.0 };
+        let a = f[0].run(x); let b = f[1].run(a); let v = lp.run(b) * 0.75;
+        let s = (t * 3.3).fract();
+        v * if s < 0.65 { (s / 0.05).min(1.0) } else { 0.0 }
+    }).collect()
+}
+fn db(a: f32, b: f32) -> f32 { 10.0 * (a / b.max(1e-20)).log10() }
+fn energy(x: &[f32]) -> f32 { x.iter().map(|v| v * v).sum() }
+/// Gelernter Stand übersteht den Neustart: schon die erste Sekunde ist sauber.
+/// Passt er nicht (anderes Headset), schadet er nicht und wird ersetzt.
+#[test]
+fn echo_gelernt_beim_start() {
+    use engine::echo::Echo;
+    let r = music(8.0, 7);
+    let e = leak(&r, 4320, 0.15);
+    let mut ec = Echo::new();
+    run_echo(&mut ec, &e, &r, None);
+    let st = ec.save().expect("gelernt");
+    // Neustart, anderes Lied, gleicher Weg
+    let r2 = music(4.0, 11);
+    let e2 = leak(&r2, 4320, 0.15);
+    let mut fresh = Echo::new();
+    let cold = run_echo(&mut fresh, &e2, &r2, None);
+    let mut warm = Echo::new();
+    assert!(warm.load(&st));
+    let hot = run_echo(&mut warm, &e2, &r2, None);
+    let s1 = |x: &[f32]| db(energy(&e2[..48_000]), energy(&x[..48_000]));
+    println!("Erste Sekunde nach dem Start: ohne gespeicherten Stand {:.1} dB, mit {:.1} dB", s1(&cold), s1(&hot));
+    assert!(s1(&hot) > 12.0 && s1(&hot) > s1(&cold) + 5.0);
+    // Anderes Headset: ganz anderer Weg. Der alte Stand darf das Echo nicht verstärken
+    let e3 = leak(&r2, 1900, 0.4);
+    let mut other = Echo::new();
+    assert!(other.load(&st));
+    let out = run_echo(&mut other, &e3, &r2, None);
+    let per = |a: usize, b: usize| db(energy(&e3[a..b]), energy(&out[a..b]));
+    println!("Anderes Headset: erste halbe Sekunde {:.1} dB, Sekunde 3 bis 4 {:.1} dB", per(0, 24_000), per(3 * 48_000, 4 * 48_000));
+    assert!(per(0, 24_000) > -1.5 && per(3 * 48_000, 4 * 48_000) > 8.0);
+    assert!(!Echo::new().load(&st[1..]));
+}
+
+fn run_echo(ec: &mut engine::echo::Echo, mic: &[f32], r: &[[f32; 2]], talk: Option<&[bool]>) -> Vec<f32> {
+    (0..mic.len()).map(|i| { if let Some(t) = talk { ec.talk = if t[i] { 0.0 } else { 1.0 } } let o = ec.run(mic[i]); ec.reference(r[i]); o }).collect()
+}
+
+#[test]
+fn echo_ohne_wartezeit() {
+    use engine::echo::Echo;
+    // Ohne Kopfhörerton kommt das Mikrofon unverändert und ohne Versatz durch
+    let near = talk(140.0, 2.0);
+    let mut ec = Echo::new();
+    let out = run_echo(&mut ec, &near, &vec![[0.0; 2]; near.len()], None);
+    assert!(out.iter().zip(&near).all(|(a, b)| a == b), "Stimme verändert oder verzögert");
+    // Mit Musik: die eigene Stimme liegt ohne Versatz im Ausgang
+    let r = music(8.0, 3);
+    let e = leak(&r, 3000, 0.1);
+    let near = talk(140.0, 8.0);
+    let mic: Vec<f32> = (0..r.len()).map(|i| e[i] + if i > 5 * 48_000 { near[i] } else { 0.0 }).collect();
+    let out = run_echo(&mut Echo::new(), &mic, &r, None);
+    let (a, b) = (6 * 48_000, 8 * 48_000);
+    let best = (0..64).map(|lag| (lag, (a..b).map(|i| out[i] * near[i - lag]).sum::<f32>())).max_by(|x, y| x.1.total_cmp(&y.1)).unwrap();
+    println!("Versatz der Stimme: {} Samples", best.0);
+    assert_eq!(best.0, 0);
+}
+
+#[test]
+fn echo_wird_entfernt() {
+    use engine::echo::Echo;
+    let secs = 16.0;
+    let r = music(secs, 7);
+    let e = leak(&r, 4320, 0.15);
+    let near = talk(140.0, secs);
+    // ab 11 s spricht man selbst dazwischen
+    let start = (11.0 * FS) as usize;
+    let mic: Vec<f32> = (0..r.len()).map(|i| e[i] + if i >= start { near[i] } else { 0.0 } + 1e-4 * ((i * 7919 % 1000) as f32 / 500.0 - 1.0)).collect();
+    let t0 = std::time::Instant::now();
+    let out = run_echo(&mut Echo::new(), &mic, &r, None);
+    let cpu = t0.elapsed().as_secs_f32() / secs * 100.0;
+    let per_s: Vec<String> = (0..11).map(|s| format!("{:.0}", db(energy(&e[s * 48_000..(s + 1) * 48_000]), energy(&out[s * 48_000..(s + 1) * 48_000])))).collect();
+    println!("Entfernt je Sekunde (dB): {}", per_s.join(" "));
+    let (a, b) = ((7.0 * FS) as usize, start);
+    let erle = db(energy(&e[a..b]), energy(&out[a..b]));
+    let (c, d) = (start + (1.0 * FS) as usize, r.len());
+    let rest: Vec<f32> = (c..d).map(|i| out[i] - near[i]).collect();
+    let echo_dt = db(energy(&e[c..d]), energy(&rest));
+    let voice = db(energy(&near[c..d]), energy(&rest));
+    println!("Echo entfernt: {erle:.1} dB allein, {echo_dt:.1} dB beim Dazwischensprechen; Stimme {voice:.1} dB über dem Rest; Rechenlast {cpu:.2} % eines Kerns");
+    assert!(erle > 15.0, "zu wenig entfernt: {erle:.1} dB");
+    assert!(echo_dt > 15.0 && voice > 20.0);
+}
+
+#[test]
+fn mithoeren_frisst_die_stimme_nicht() {
+    // Beim Mithören geht die eigene Stimme (verarbeitet) in den Kopfhörer und läuft leise zurück.
+    // Die Echo-Entfernung darf dabei die eigene Stimme nicht wegrechnen, auch nicht bei langen Tönen.
+    use engine::echo::Echo;
+    let secs = 16.0;
+    let mut near = talk(130.0, secs);
+    for v in &mut near[..8 * 48_000] { *v = 0.0 }
+    // gehaltener Ton von 12 bis 15 s, wie beim Singen
+    let mut ph = 0f32;
+    let mut f = biquad::Biquad::default();
+    f.set_peak(FS, 700.0, 4.0, 24.0);
+    for i in 12 * 48_000..15 * 48_000 { ph = (ph + 220.0 / FS).fract(); near[i] = f.run(if ph < 220.0 / FS { 1.0 } else { 0.0 }) * 0.6 }
+    let lat = 2400;
+    let mut env = 0f32;
+    let talking: Vec<bool> = near.iter().map(|v| { env = (env * 0.9999).max(v.abs()); env > 0.01 }).collect();
+    for with_music in [false, true] {
+        let m = music(secs, 5);
+        // Kopfhörer: eigene Stimme (nach der Verarbeitung) und eventuell Musik
+        let r: Vec<[f32; 2]> = (0..near.len()).map(|i| {
+            let v = if i >= lat { near[i - lat] } else { 0.0 };
+            if with_music { [v + m[i][0] * 0.5, v + m[i][1] * 0.5] } else { [v, v] }
+        }).collect();
+        let e = leak(&r, 3360, 0.1);
+        let mic: Vec<f32> = (0..near.len()).map(|i| near[i] + e[i]).collect();
+        let out = run_echo(&mut Echo::new(), &mic, &r, Some(&talking));
+        let (a, b) = (9 * 48_000, near.len());
+        let rest: Vec<f32> = (a..b).map(|i| out[i] - near[i]).collect();
+        let voice = db(energy(&near[a..b]), energy(&rest));
+        let echo_red = db(energy(&e[a..b]), energy(&rest));
+        let held: Vec<f32> = (13 * 48_000..15 * 48_000).map(|i| out[i] - near[i]).collect();
+        let held_db = db(energy(&near[13 * 48_000..15 * 48_000]), energy(&held));
+        let what = if with_music { "mit Musik" } else { "nur Stimme" };
+        println!("Mithören {what}: Stimme {voice:.1} dB über dem Rest, gehaltener Ton {held_db:.1} dB, Echo um {echo_red:.1} dB gesenkt");
+        // Nie schlechter als ganz ohne Echo-Entfernung, gehaltene Töne bleiben heil
+        assert!(echo_red > -0.5 && held_db > 15.0, "eigene Stimme beschädigt");
+        if with_music { assert!(echo_red > 10.0 && voice > 20.0, "Echo kaum entfernt") }
+    }
+}
+
+#[test]
+fn echo_bei_wechselndem_umweg() {
+    use engine::echo::Echo;
+    let secs = 14.0;
+    let r = music(secs, 11);
+    // Umweg 60 ms bis 7 s, dann wachsen die Puffer um 40 ms
+    let switch = 7 * 48_000;
+    let e1 = leak(&r, 2880 + 1500, 0.12);
+    let e2 = leak(&r, 2880 + 1500 + 1920, 0.12);
+    let mic: Vec<f32> = (0..r.len()).map(|i| if i < switch { e1[i] } else { e2[i] }).collect();
+    let mut ec = Echo::new();
+    let out: Vec<f32> = (0..r.len()).map(|i| {
+        if i % 256 == 0 { ec.set_known_delay(if i < switch { 2880 } else { 2880 + 1920 }) }
+        let o = ec.run(mic[i]); ec.reference(r[i]); o
+    }).collect();
+    let before = db(energy(&e1[5 * 48_000..switch]), energy(&out[5 * 48_000..switch]));
+    let after = db(energy(&e2[switch + 48_000..switch + 3 * 48_000]), energy(&out[switch + 48_000..switch + 3 * 48_000]));
+    println!("Umweg wechselt: vorher {before:.1} dB, danach {after:.1} dB (Verschiebung {})", ec.known_delay());
+    assert!(before > 12.0 && after > 12.0);
 }

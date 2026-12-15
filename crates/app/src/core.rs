@@ -2,14 +2,14 @@
 //! der bis auf eine kurze Prüfung pro Sekunde schläft.
 use crate::{audio, config::*, hotkeys, links};
 use engine::{RATE, calib::{CalibError, Calibration}, decode, fx::VoiceParams, mixer::{Cmd, Event, Handle, Meters, Mixer, Recording, mixer}, stream::{HEAD_FRAMES, Status, Streamer}};
-use std::{collections::HashMap, path::PathBuf, sync::{Arc, Mutex, atomic::Ordering::*, mpsc}, time::{Duration, Instant}};
+use std::{collections::HashMap, fs, path::PathBuf, sync::{Arc, Mutex, atomic::Ordering::*, mpsc}, time::{Duration, Instant}};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Target { Sound(u32), Preset(usize), Stop, Mute, Music }
 #[derive(Clone, Copy, Debug)]
 pub enum Level { Mic, Music, Sounds, Monitor, Reverb, ReverbSize }
 #[derive(Clone, Copy, Debug)]
-pub enum Toggle { SelfListen, Gate, AutoLevel, Duck, Light, CloseToTray }
+pub enum Toggle { SelfListen, Echo, Gate, AutoLevel, Duck, Light, CloseToTray }
 #[derive(Clone, Copy, Debug)]
 pub enum Param { Pitch, Formant, LowCut, HighCut, Drive, Presence, Noise, Squelch, Rotor, Compress, Gain, Body, Horn }
 
@@ -20,7 +20,9 @@ pub enum Msg {
     Link(String), LinkDone(String, Result<(u32, String, f32), String>), InstallTools, ToolsDone(Result<(), String>), Status(String),
     PlaySong(u32), RemoveSong(u32), MusicToggle, MusicStop, Seek(f32),
     Level(Level, f32), Toggle(Toggle), Preset(usize), Param(Param, f32), ResetPreset(usize), NewPreset, RenamePreset(usize, String), DeletePreset(usize),
-    Device(char, String), Refresh, Calibrate, CalibDone(Result<f32, CalibError>), ClearSync, Record, SaveRecording(PathBuf), SetupDone,
+    Device(char, String), Refresh, Calibrate, CalibDone(Result<f32, CalibError>, f32), ClearSync,
+    /// Aufnehmen, was die anderen hören (Sekunden), danach nur im eigenen Kopfhörer abspielen
+    Record(f32), SaveRecording(PathBuf), SetupDone,
     Quit,
 }
 
@@ -35,6 +37,8 @@ pub struct View {
     pub message: String, pub busy: bool, pub tools: bool, pub calibrating: bool, pub recording: bool, pub has_recording: bool, pub music: Option<(u32, bool)>,
     /// Stand beim Laden von Links, erscheint direkt unter dem Linkfeld
     pub link: String, pub linking: bool, pub installing: bool,
+    /// Weg Kopfhörer → Mikrofon, wie ihn die Geräte melden (ms)
+    pub route_ms: f32,
 }
 
 pub struct Core {
@@ -42,6 +46,10 @@ pub struct Core {
     heads: HashMap<u32, Arc<[i16]>>, live: Arc<Live>, voice: u32, muted: bool, capture: Option<Target>,
     devices: audio::Devices, message: String, link: String, linking: u32, jobs: u32, installing: bool, calibrating: bool, recording: bool, last_rec: Option<Vec<f32>>,
     tx: mpsc::Sender<Msg>, on_view: Box<dyn Fn(View) + Send>, dirty: bool, unsaved: Option<Instant>, retry: Instant, calib_since: Instant, resend: bool,
+    /// Gerätepaar, zu dem die Echo-Entfernung gerade gelernt hat
+    echo_key: Option<String>,
+    /// Zuletzt angezeigter Weg Kopfhörer → Mikrofon (µs)
+    shown_route: u32,
 }
 
 /// Startet den Kern. `on_view` wird bei jeder Änderung mit dem neuen Stand aufgerufen.
@@ -56,7 +64,7 @@ pub fn start(paths: Paths, with_audio: bool, on_view: impl Fn(View) + Send + 'st
     std::thread::Builder::new().name("core".into()).spawn(move || {
         let mut c = Core { paths, with_audio, cfg, h, mixer: Arc::new(Mutex::new(m)), io: None, streamer: Streamer::start(), heads: HashMap::new(), live: l2, voice: 1, muted: false, capture: None,
             devices: Default::default(), message: String::new(), link: String::new(), linking: 0, jobs: 0, installing: false, calibrating: false, recording: false, last_rec: None, tx: t2, on_view: Box::new(on_view),
-            dirty: true, unsaved: None, retry: Instant::now(), calib_since: Instant::now(), resend: false };
+            dirty: true, unsaved: None, retry: Instant::now(), calib_since: Instant::now(), resend: false, echo_key: None, shown_route: 0 };
         c.boot();
         c.run(rx);
     }).expect("Thread");
@@ -88,10 +96,36 @@ impl Core {
     }
     fn restart(&mut self) {
         self.io = None; // erst freigeben, dann neu öffnen
+        self.keep_echo();
         if !self.with_audio { return }
         self.io = Some(audio::start(self.mixer.clone(), &self.cfg.mic, &self.cfg.headphones, &self.cfg.cable));
         self.retry = Instant::now();
         self.dirty = true;
+    }
+    /// Gelerntes Echo für das bisherige Gerätepaar aufheben und das für das jetzige laden.
+    /// Nur, solange kein Gerät läuft: so wartet der Tonweg nie auf den Mischer.
+    fn keep_echo(&mut self) {
+        let key = format!("{}\n{}", self.cfg.mic.as_deref().unwrap_or("Standard"), self.cfg.headphones.as_deref().unwrap_or("Standard"));
+        let f = self.paths.root.join("echo.bin");
+        let Ok(mut m) = self.mixer.lock() else { return };
+        if let (Some(old), Some(st)) = (&self.echo_key, m.echo_state()) {
+            let mut b = (old.len() as u32).to_le_bytes().to_vec();
+            b.extend(old.as_bytes());
+            for v in st { b.extend(v.to_le_bytes()) }
+            let _ = fs::write(&f, b);
+        }
+        let saved = fs::read(&f).ok().and_then(|b| {
+            let n = u32::from_le_bytes(b.get(..4)?.try_into().ok()?) as usize;
+            (b.get(4..4 + n)? == key.as_bytes()).then(|| b[4 + n..].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f32>>())
+        });
+        m.set_echo_state(saved.as_deref());
+        self.echo_key = Some(key);
+    }
+    /// Einstellungen und Gelerntes sichern, Geräte schließen
+    fn quit(&mut self) {
+        let _ = self.cfg.save(&self.paths);
+        self.io = None;
+        self.keep_echo();
     }
     fn send(&mut self, c: Cmd) {
         // Liest gerade kein Gerät, läuft der Puffer voll: Zustand später neu setzen
@@ -110,8 +144,8 @@ impl Core {
             let busy = !self.live.playing.lock().unwrap().is_empty() || self.live.music.lock().unwrap().is_some() || self.calibrating || self.recording;
             let wait = if self.dirty { Duration::ZERO } else if busy { Duration::from_millis(150) } else { Duration::from_millis(1000) };
             match rx.recv_timeout(wait) {
-                Ok(Msg::Quit) => { let _ = self.cfg.save(&self.paths); self.io = None; return }
-                Ok(m) => { self.handle(m); while let Ok(m) = rx.try_recv() { if matches!(m, Msg::Quit) { let _ = self.cfg.save(&self.paths); self.io = None; return } self.handle(m) } }
+                Ok(Msg::Quit) => { self.quit(); return }
+                Ok(m) => { self.handle(m); while let Ok(m) = rx.try_recv() { if matches!(m, Msg::Quit) { self.quit(); return } self.handle(m) } }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
@@ -132,6 +166,8 @@ impl Core {
                 self.unsaved = None;
                 if let Err(e) = self.cfg.save(&self.paths) { self.say(format!("Einstellungen konnten nicht gespeichert werden: {e}")); }
             }
+            let r = self.live.meters.route_us.load(Relaxed);
+            if r.abs_diff(self.shown_route) > 2000 { self.shown_route = r; self.dirty = true }
             if self.dirty { self.dirty = false; self.publish(); }
         }
     }
@@ -142,6 +178,7 @@ impl Core {
             message: self.message.clone(), busy: self.jobs > 0 || self.installing, tools: links::ready(&self.paths), calibrating: self.calibrating, recording: self.recording,
             has_recording: self.last_rec.is_some(), music: self.live.music.lock().unwrap().as_ref().map(|m| (m.song, m.paused)),
             link: self.link.clone(), linking: self.linking > 0, installing: self.installing,
+            route_ms: self.live.meters.route_us.load(Relaxed) as f32 / 1000.0,
         });
     }
 
@@ -155,7 +192,8 @@ impl Core {
                 }
                 Event::Calibrated(c) => {
                     let tx = self.tx.clone();
-                    std::thread::spawn(move || { low_priority(); let _ = tx.send(Msg::CalibDone(c.analyse())); });
+                    let route = c.route;
+                    std::thread::spawn(move || { low_priority(); let _ = tx.send(Msg::CalibDone(c.analyse().map(|d| d - route), route)); });
                 }
                 Event::Recorded(r) => {
                     self.recording = false;
@@ -164,7 +202,7 @@ impl Core {
                     self.last_rec = Some(r.data);
                     let ok = decode::write_wav(&p, self.last_rec.as_ref().unwrap()).is_ok() && decode::import(&p, &c).is_ok();
                     if ok { if let Some(v) = self.open(&c, None, 0, 1.0, 0.0) { self.send(Cmd::Preview(v)); } }
-                    self.say("Testaufnahme wird jetzt nur in deinem Kopfhörer abgespielt.");
+                    self.say("Jetzt hörst du genau, was die anderen gehört haben. Läuft nur in deinem Kopfhörer.");
                 }
             }
         }
@@ -346,7 +384,7 @@ impl Core {
             }
             Msg::Toggle(t) => {
                 let c = &mut self.cfg;
-                let b = match t { Toggle::SelfListen => &mut c.self_listen, Toggle::Gate => &mut c.gate, Toggle::AutoLevel => &mut c.auto_level, Toggle::Duck => &mut c.duck, Toggle::Light => &mut c.light, Toggle::CloseToTray => &mut c.close_to_tray };
+                let b = match t { Toggle::SelfListen => &mut c.self_listen, Toggle::Echo => &mut c.echo, Toggle::Gate => &mut c.gate, Toggle::AutoLevel => &mut c.auto_level, Toggle::Duck => &mut c.duck, Toggle::Light => &mut c.light, Toggle::CloseToTray => &mut c.close_to_tray };
                 *b = !*b;
                 self.apply(); self.changed()
             }
@@ -400,17 +438,26 @@ impl Core {
                 self.send(Cmd::Calibrate(Box::new(Calibration::new())));
                 self.say("Halte eine Kopfhörermuschel ans Mikrofon. Die Messung dauert vier Sekunden.")
             } else { self.say("Für die Messung müssen Mikrofon und Kopfhörer laufen.") },
-            Msg::CalibDone(r) => {
+            Msg::CalibDone(r, route) => {
                 self.calibrating = false;
                 match r {
-                    Ok(d) => { self.cfg.sync = Some(d); self.apply(); self.say(format!("Gemessen: {:.0} ms. Musik und Gesang liegen jetzt übereinander.", d / RATE as f32 * 1000.0)) }
+                    Ok(extra) => {
+                        self.cfg.sync = Some(extra);
+                        self.apply();
+                        let ms = |x: f32| x / RATE as f32 * 1000.0;
+                        self.say(format!("Nachgemessen: {:.0} ms vom Kopfhörer zurück ins Mikrofon, {:+.0} ms gegenüber der automatischen Angabe. Gesang und Musik liegen jetzt übereinander.", ms(route + extra), ms(extra)))
+                    }
                     Err(CalibError::TooQuiet) => self.say("Das Testsignal kam nicht am Mikrofon an. Kopfhörer näher ans Mikrofon halten oder lauter stellen."),
                     Err(CalibError::Unstable) => self.say("Die Messung schwankt zu stark. Bitte ruhig halten und wiederholen."),
                 }
                 self.changed()
             }
             Msg::ClearSync => { self.cfg.sync = None; self.apply(); self.changed() }
-            Msg::Record => if !self.recording { self.recording = true; self.send(Cmd::Record(Box::new(Recording::new(8.0)))); self.say("Aufnahme läuft, 8 Sekunden. Sprich und spiele Musik oder Sounds ab.") },
+            Msg::Record(secs) => if !self.recording {
+                self.recording = true;
+                self.send(Cmd::Record(Box::new(Recording::new(secs))));
+                self.say(format!("Sprich jetzt, {secs:.0} Sekunden lang. Danach hörst du genau, was bei den anderen ankommt."))
+            },
             Msg::SaveRecording(p) => if let Some(r) = &self.last_rec { let m = match decode::write_wav(&p, r) { Ok(()) => format!("Gespeichert: {}", p.display()), Err(e) => format!("Speichern fehlgeschlagen: {e}") }; self.say(m) },
             Msg::SetupDone => { self.cfg.setup_done = true; self.changed() }
             Msg::Quit => {}

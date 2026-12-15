@@ -1071,6 +1071,7 @@ name = "engine"
 version = "0.1.0"
 dependencies = [
  "nnnoiseless",
+ "realfft",
  "rtrb",
  "symphonia",
 ]
@@ -4176,7 +4177,7 @@ dependencies = [
 
 [[package]]
 name = "soundboard"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "cpal",
  "engine",
