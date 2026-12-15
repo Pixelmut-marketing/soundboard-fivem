@@ -75,7 +75,17 @@ pub fn install(p: &Paths, mut status: impl FnMut(&str)) -> Result<(), String> {
     Ok(())
 }
 
-pub struct Loaded { pub title: String, pub file: PathBuf }
+pub struct Loaded { pub title: String, pub file: PathBuf, /** Dauer laut Seite in Sekunden */ pub seconds: Option<f32> }
+
+/// Nur vollständige Dateien über normales HTTPS: Streaming-Häppchen (HLS) landen ohne ffmpeg
+/// als Rohdaten in der Datei und klingen dann verzerrt und zerhackt.
+pub const FORMATS: &str = "bestaudio[ext=m4a][protocol^=http]/bestaudio[acodec^=mp4a][protocol^=http]/bestaudio[ext=mp3][protocol^=http]\
+/bestaudio[ext=ogg][protocol^=http]/bestaudio[ext=wav][protocol^=http]/best[ext=mp4][acodec^=mp4a][protocol^=http]";
+
+/// Weicht die Länge stark von der Angabe der Seite ab, ist die Datei falsch gelesen worden.
+pub fn length_ok(expected: Option<f32>, got: f32) -> bool {
+    match expected { Some(e) if e > 1.0 => (got - e).abs() <= (e * 0.03).max(2.5), _ => true }
+}
 
 pub fn load(p: &Paths, url: &str, job: u32) -> Result<Loaded, String> {
     let url = valid_url(url).ok_or("Das ist kein gültiger Link.")?;
@@ -83,8 +93,8 @@ pub fn load(p: &Paths, url: &str, job: u32) -> Result<Loaded, String> {
     let tag = format!("link{job}");
     let out = p.tmp().join(format!("{tag}.%(ext)s"));
     let mut c = Command::new(ytdlp(p));
-    c.args(["--ignore-config", "--no-playlist", "--no-warnings", "--no-progress", "--no-mtime", "--no-part", "--quiet", "--no-simulate", "--print", "before_dl:%(title)s",
-            "-f", "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[ext=mp3]/bestaudio[ext=ogg]/bestaudio[ext=wav]/best[ext=mp4]",
+    c.args(["--ignore-config", "--no-playlist", "--no-warnings", "--no-progress", "--no-mtime", "--no-part", "--quiet", "--no-simulate", "--print", "before_dl:%(title)s", "--print", "before_dl:%(duration)s",
+            "-f", FORMATS,
             "--max-filesize", "300M", "--socket-timeout", "20", "--retries", "2", "--encoding", "utf-8"])
         .arg("--match-filters").arg(format!("!is_live & duration <=? {}", MAX_MINUTES * 60))
         .arg("--js-runtimes").arg(format!("quickjs:{}", qjs(p).display()))
@@ -97,8 +107,10 @@ pub fn load(p: &Paths, url: &str, job: u32) -> Result<Loaded, String> {
     match file {
         Some(file) if o.status.success() => {
             let t = String::from_utf8_lossy(&o.stdout);
-            let title = t.lines().next().map(str::trim).filter(|t| !t.is_empty()).unwrap_or("Unbenannter Titel").to_string();
-            Ok(Loaded { title, file })
+            let mut l = t.lines().map(str::trim);
+            let title = l.next().filter(|t| !t.is_empty()).unwrap_or("Unbenannter Titel").to_string();
+            let seconds = l.next().and_then(|d| d.parse::<f32>().ok());
+            Ok(Loaded { title, file, seconds })
         }
         f => { if let Some(f) = f { let _ = fs::remove_file(f); } Err(explain(&err, o.status.success())) }
     }
@@ -126,6 +138,12 @@ mod tests {
         for u in ["", "youtube.com", "file:///etc/passwd", "--exec=calc", "https://", "https://a.b/ --exec x", "javascript:1"] { assert!(valid_url(u).is_none(), "{u}"); }
     }
     #[test]
+    fn laenge() {
+        assert!(length_ok(Some(200.0), 201.0) && length_ok(None, 5.0) && length_ok(Some(10.0), 12.0));
+        // 44,1 statt 48 kHz: 8 % zu lang
+        assert!(!length_ok(Some(200.0), 217.7));
+    }
+    #[test]
     fn pruefsummen() {
         let h = "a".repeat(64);
         let l = format!("{h}  yt-dlp.exe\n{}  yt-dlp", "b".repeat(64));
@@ -140,10 +158,11 @@ mod tests {
         let root = std::env::temp_dir().join(format!("sblink{}", std::process::id()));
         let p = Paths { root: root.clone() };
         for d in ["tools", "tmp"] { fs::create_dir_all(root.join(d)).unwrap(); }
-        let script = "#!/bin/sh\nfor a in \"$@\"; do last=\"$a\"; if [ \"$prev\" = \"-o\" ]; then o=\"$a\"; fi; prev=\"$a\"; done\ncase \"$last\" in *fail*) echo 'ERROR: Private video' >&2; exit 1;; *skip*) exit 0;; esac\necho 'Mein Lied'\necho x > \"$(echo \"$o\" | sed 's/%(ext)s/m4a/')\"\n";
+        let script = "#!/bin/sh\nfor a in \"$@\"; do last=\"$a\"; if [ \"$prev\" = \"-o\" ]; then o=\"$a\"; fi; prev=\"$a\"; done\ncase \"$last\" in *fail*) echo 'ERROR: Private video' >&2; exit 1;; *skip*) exit 0;; esac\necho 'Mein Lied'\necho 61.5\necho x > \"$(echo \"$o\" | sed 's/%(ext)s/m4a/')\"\n";
         for f in [ytdlp(&p), qjs(&p)] { fs::write(&f, script).unwrap(); fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap(); }
         let l = load(&p, "https://example.com/ok", 1).unwrap();
         assert_eq!(l.title, "Mein Lied");
+        assert_eq!(l.seconds, Some(61.5));
         assert!(l.file.ends_with("link1.m4a"));
         assert_eq!(load(&p, "https://example.com/fail", 2).err().unwrap(), "Dieses Video ist nicht verfügbar.");
         assert!(load(&p, "https://example.com/skip", 3).err().unwrap().contains("Livestreams"));

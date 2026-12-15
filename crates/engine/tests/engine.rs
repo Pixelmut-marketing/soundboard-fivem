@@ -181,6 +181,37 @@ fn takt_drift_ohne_knackser() {
 }
 
 #[test]
+fn geraete_mit_grossen_happen() {
+    // VB-CABLE und Bluetooth liefern oft in großen Paketen. Nach kurzer Eingewöhnung darf nichts mehr abreißen.
+    for (chunk_in, chunk_out) in [(480usize, 256usize), (2048, 256), (4096, 441), (7168, 480), (480, 2048)] {
+        let (mut tx, mut rx) = link::<1>(48_000, 44_100, 14.0);
+        let mut y = Vec::new();
+        let mut out = vec![[0f32; 1]; chunk_out];
+        let (mut made, mut read) = (0u64, 0u64);
+        let (mut u0, mut o0) = (0, 0);
+        while y.len() < 44_100 * 60 {
+            // Zeit läuft in Schritten des Lesers; der Schreiber liefert, sobald ein Paket voll ist
+            read += chunk_out as u64;
+            let due = (read as f64 * 48_000.0 / 44_100.0) as u64 / chunk_in as u64 * chunk_in as u64 + chunk_in as u64;
+            while made < due { tx.push([0.5 * (std::f64::consts::TAU * 440.0 * made as f64 / 48_000.0).sin() as f32]); made += 1; }
+            rx.read(&mut out);
+            y.extend(out.iter().map(|o| o[0]));
+            if y.len() == 44_100 * 10 / chunk_out * chunk_out {
+                u0 = rx.stats.underruns.load(std::sync::atomic::Ordering::Relaxed);
+                o0 = rx.stats.overruns.load(std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let u = rx.stats.underruns.load(std::sync::atomic::Ordering::Relaxed) - u0;
+        let o = rx.stats.overruns.load(std::sync::atomic::Ordering::Relaxed) - o0;
+        let tail = &y[44_100 * 10..];
+        let smooth = 0.5 * (TAU * 440.0 / 44_100.0).powi(2);
+        println!("Pakete {chunk_in}/{chunk_out}: Aussetzer {u}, Überläufe {o}, Knackmaß {:.2}, Vorrat {:.0} ms", click(tail) / smooth, rx.latency_ms());
+        assert_eq!((u, o), (0, 0));
+        assert!(click(tail) < smooth * 1.5);
+    }
+}
+
+#[test]
 fn import_und_wiedergabe() {
     let (src, dst) = (tmp("a.wav"), tmp("a.sbc"));
     let secs = 3.0;
@@ -303,4 +334,38 @@ fn rechenlast() {
         for c in x.chunks_exact(240) { let (mut o, mut mo) = ([0f32; 240], [[0f32; 2]; 240]); m.render(c, &mut o, &mut mo); }
         println!("{n:6}: {:.2} % eines Kerns (dieser Rechner)", t.elapsed().as_secs_f64() / 20.0 * 100.0);
     }
+}
+
+#[test]
+fn klar_bleibt_klar_nach_allen_effekten() {
+    // Sprechähnlich: Vokal mit Silben, Zischlaute, Pausen. Echte Einstellungen mit Gate und Automatik.
+    let v = vowel(125.0, 16.0);
+    let mut seed = 99u32;
+    let x: Vec<f32> = v.iter().enumerate().map(|(i, s)| {
+        seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+        let t = i as f32 / FS;
+        let syl = (0.5 + 0.5 * (TAU * 3.5 * t).sin()).powi(2);
+        let pause = if (t % 2.0) > 1.6 { 0.0 } else { 1.0 };
+        let hiss = if (t % 0.7) > 0.6 { seed as i32 as f32 / 2.1e9 * 0.05 } else { 0.0 };
+        (s * syl + hiss) * pause
+    }).collect();
+    let run = |cycle: bool| {
+        let (mut m, mut h) = mixer();
+        let _ = h.cmd.push(Cmd::Settings(Settings::default()));
+        let ps = [VoiceParams::CRIME, VoiceParams::BRIGHT, VoiceParams::DARK, VoiceParams::MEGAPHONE, VoiceParams::RADIO, VoiceParams::HELI, VoiceParams::CLEAN];
+        let mut out = Vec::new();
+        for (b, c) in x.chunks_exact(240).enumerate() {
+            // alle 0,6 s ein anderes Preset, ab 4,2 s wieder Klar
+            if cycle && b % 120 == 0 && b / 120 < ps.len() { let _ = h.cmd.push(Cmd::Preset(ps[b / 120])); }
+            let (mut o, mut mo) = ([0f32; 240], [[0f32; 2]; 240]);
+            m.render(c, &mut o, &mut mo);
+            out.extend(o);
+        }
+        out
+    };
+    let (a, b) = (run(false), run(true));
+    let from = (6.0 * FS) as usize;
+    let diff: Vec<f32> = a[from..].iter().zip(&b[from..]).map(|(p, q)| p - q).collect();
+    println!("Klar frisch {:.4}, Klar nach Effekten {:.4}, Unterschied {:.6}", rms(&a[from..]), rms(&b[from..]), rms(&diff));
+    assert!(rms(&diff) < 1e-4 * rms(&a[from..]).max(1e-3));
 }

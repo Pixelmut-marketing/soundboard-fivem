@@ -7,11 +7,11 @@ use std::{collections::HashMap, path::PathBuf, sync::{Arc, Mutex, atomic::Orderi
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Target { Sound(u32), Preset(usize), Stop, Mute, Music }
 #[derive(Clone, Copy, Debug)]
-pub enum Level { Mic, Music, Sounds, Monitor, Reverb, ReverbSize, Gate }
+pub enum Level { Mic, Music, Sounds, Monitor, Reverb, ReverbSize }
 #[derive(Clone, Copy, Debug)]
 pub enum Toggle { SelfListen, Gate, AutoLevel, Duck, Light, CloseToTray }
 #[derive(Clone, Copy, Debug)]
-pub enum Param { Pitch, Formant, LowCut, HighCut, Drive, Presence, Noise, Squelch, Rotor, Compress, Gain }
+pub enum Param { Pitch, Formant, LowCut, HighCut, Drive, Presence, Noise, Squelch, Rotor, Compress, Gain, Body, Horn }
 
 pub enum Msg {
     Key(Key), Capture(Option<Target>), ClearKey(Target),
@@ -33,12 +33,14 @@ pub struct Live { pub meters: Arc<Meters>, pub playing: Mutex<Vec<Playing>>, pub
 pub struct View {
     pub cfg: Config, pub devices: audio::Devices, pub running: audio::Running, pub muted: bool, pub capture: Option<Target>,
     pub message: String, pub busy: bool, pub tools: bool, pub calibrating: bool, pub recording: bool, pub has_recording: bool, pub music: Option<(u32, bool)>,
+    /// Stand beim Laden von Links, erscheint direkt unter dem Linkfeld
+    pub link: String, pub linking: bool, pub installing: bool,
 }
 
 pub struct Core {
     paths: Paths, with_audio: bool, cfg: Config, h: Handle, mixer: Arc<Mutex<Mixer>>, io: Option<audio::Io>, streamer: Streamer,
     heads: HashMap<u32, Arc<[i16]>>, live: Arc<Live>, voice: u32, muted: bool, capture: Option<Target>,
-    devices: audio::Devices, message: String, jobs: u32, installing: bool, calibrating: bool, recording: bool, last_rec: Option<Vec<f32>>,
+    devices: audio::Devices, message: String, link: String, linking: u32, jobs: u32, installing: bool, calibrating: bool, recording: bool, last_rec: Option<Vec<f32>>,
     tx: mpsc::Sender<Msg>, on_view: Box<dyn Fn(View) + Send>, dirty: bool, unsaved: Option<Instant>, retry: Instant, calib_since: Instant, resend: bool,
 }
 
@@ -53,7 +55,7 @@ pub fn start(paths: Paths, with_audio: bool, on_view: impl Fn(View) + Send + 'st
     let (t2, l2) = (tx.clone(), live.clone());
     std::thread::Builder::new().name("core".into()).spawn(move || {
         let mut c = Core { paths, with_audio, cfg, h, mixer: Arc::new(Mutex::new(m)), io: None, streamer: Streamer::start(), heads: HashMap::new(), live: l2, voice: 1, muted: false, capture: None,
-            devices: Default::default(), message: String::new(), jobs: 0, installing: false, calibrating: false, recording: false, last_rec: None, tx: t2, on_view: Box::new(on_view),
+            devices: Default::default(), message: String::new(), link: String::new(), linking: 0, jobs: 0, installing: false, calibrating: false, recording: false, last_rec: None, tx: t2, on_view: Box::new(on_view),
             dirty: true, unsaved: None, retry: Instant::now(), calib_since: Instant::now(), resend: false };
         c.boot();
         c.run(rx);
@@ -101,6 +103,7 @@ impl Core {
     fn apply(&mut self) { let s = self.cfg.settings(self.muted); self.send(Cmd::Settings(s)); }
     fn changed(&mut self) { self.dirty = true; self.unsaved.get_or_insert_with(Instant::now); }
     fn say(&mut self, m: impl Into<String>) { self.message = m.into(); self.dirty = true; }
+    fn say_link(&mut self, m: impl Into<String>) { self.link = m.into(); self.dirty = true; }
 
     fn run(&mut self, rx: mpsc::Receiver<Msg>) {
         loop {
@@ -138,6 +141,7 @@ impl Core {
             cfg: self.cfg.clone(), devices: self.devices.clone(), running: self.io.as_ref().map(|i| i.running.clone()).unwrap_or_default(), muted: self.muted, capture: self.capture,
             message: self.message.clone(), busy: self.jobs > 0 || self.installing, tools: links::ready(&self.paths), calibrating: self.calibrating, recording: self.recording,
             has_recording: self.last_rec.is_some(), music: self.live.music.lock().unwrap().as_ref().map(|m| (m.song, m.paused)),
+            link: self.link.clone(), linking: self.linking > 0, installing: self.installing,
         });
     }
 
@@ -278,18 +282,22 @@ impl Core {
                 self.changed()
             }
             Msg::Link(u) => {
-                if links::valid_url(&u).is_none() { self.say("Bitte einen vollständigen Link einfügen, der mit https:// beginnt."); return }
-                if !links::ready(&self.paths) { self.say("Für Links fehlt noch die Link-Komponente. Du findest sie unter Einrichten."); return }
+                if links::valid_url(&u).is_none() { self.say_link("Bitte einen vollständigen Link einfügen, der mit https:// beginnt."); return }
+                if !links::ready(&self.paths) { self.say_link("Für Links fehlt noch die Link-Komponente. Lade sie einmalig über den Knopf darunter."); return }
                 // Schon geladen: sofort spielen
                 if let Some(id) = self.cfg.songs.iter().find(|s| s.source == u.trim()).map(|s| s.id) { self.play_song(id, 0); return }
                 let id = self.cfg.new_id();
                 let (p, tx) = (self.paths.clone(), self.tx.clone());
                 self.jobs += 1;
-                self.say("Lade Audio aus dem Link …");
+                self.linking += 1;
+                self.say_link("Lade den Titel komplett, das dauert ein paar Sekunden …");
                 std::thread::spawn(move || {
                     low_priority();
                     let r = links::load(&p, &u, id).and_then(|l| {
-                        let r = decode::import(&l.file, &p.song(id)).map(|i| (id, l.title, i.seconds())).map_err(|e| e.to_string());
+                        let r = decode::import(&l.file, &p.song(id)).map_err(|e| e.to_string()).and_then(|i| {
+                            if links::length_ok(l.seconds, i.seconds()) { Ok((id, l.title, i.seconds())) }
+                            else { let _ = std::fs::remove_file(p.song(id)); Err("Der Titel kam beschädigt an und wird nicht abgespielt. Bitte die Link-Komponente aktualisieren und erneut laden.".into()) }
+                        });
                         let _ = std::fs::remove_file(&l.file);
                         r
                     });
@@ -298,25 +306,26 @@ impl Core {
             }
             Msg::LinkDone(source, r) => {
                 self.jobs -= 1;
+                self.linking -= 1;
                 match r {
                     Ok((id, title, seconds)) => {
                         self.cfg.songs.insert(0, Song { id, title: title.clone(), source, seconds });
                         // Speicherplatz begrenzen: die 20 letzten Titel bleiben
                         while self.cfg.songs.len() > 20 { if let Some(s) = self.cfg.songs.pop() { let _ = std::fs::remove_file(self.paths.song(s.id)); } }
-                        self.say(format!("{title} ist geladen."));
+                        self.say_link(format!("Geladen: {title}"));
                         self.changed()
                     }
-                    Err(e) => self.say(e),
+                    Err(e) => self.say_link(e),
                 }
             }
             Msg::InstallTools => if !self.installing {
                 self.installing = true;
                 let (p, tx) = (self.paths.clone(), self.tx.clone());
                 std::thread::spawn(move || { low_priority(); let t = tx.clone(); let r = links::install(&p, move |s| { let _ = t.send(Msg::Status(s.into())); }); let _ = tx.send(Msg::ToolsDone(r)); });
-                self.say("Link-Komponente wird geladen …")
+                self.say_link("Link-Komponente wird geladen …")
             },
-            Msg::ToolsDone(r) => { self.installing = false; match r { Ok(()) => self.say("Link-Komponente ist bereit."), Err(e) => self.say(e) } }
-            Msg::Status(s) => self.say(s),
+            Msg::ToolsDone(r) => { self.installing = false; match r { Ok(()) => self.say_link("Link-Komponente ist bereit. Füge jetzt einen Link ein."), Err(e) => self.say_link(e) } }
+            Msg::Status(s) => self.say_link(s),
             Msg::PlaySong(id) => self.play_song(id, 0),
             Msg::RemoveSong(id) => {
                 if self.live.music.lock().unwrap().as_ref().is_some_and(|m| m.song == id) { self.handle(Msg::MusicStop) }
@@ -332,7 +341,7 @@ impl Core {
             }
             Msg::Level(l, v) => {
                 let c = &mut self.cfg;
-                match l { Level::Mic => c.mic_db = v, Level::Music => c.music_db = v, Level::Sounds => c.sounds_db = v, Level::Monitor => c.monitor_db = v, Level::Reverb => c.reverb = v, Level::ReverbSize => c.reverb_size = v, Level::Gate => c.gate_db = v }
+                match l { Level::Mic => c.mic_db = v, Level::Music => c.music_db = v, Level::Sounds => c.sounds_db = v, Level::Monitor => c.monitor_db = v, Level::Reverb => c.reverb = v, Level::ReverbSize => c.reverb_size = v }
                 self.apply(); self.changed()
             }
             Msg::Toggle(t) => {
@@ -346,7 +355,7 @@ impl Core {
                 let i = self.cfg.preset;
                 let s = &mut self.cfg.presets[i];
                 *match p { Param::Pitch => &mut s.pitch, Param::Formant => &mut s.formant, Param::LowCut => &mut s.low_cut, Param::HighCut => &mut s.high_cut, Param::Drive => &mut s.drive, Param::Presence => &mut s.presence,
-                    Param::Noise => &mut s.noise, Param::Squelch => &mut s.squelch, Param::Rotor => &mut s.rotor, Param::Compress => &mut s.compress, Param::Gain => &mut s.gain_db } = v;
+                    Param::Noise => &mut s.noise, Param::Squelch => &mut s.squelch, Param::Rotor => &mut s.rotor, Param::Compress => &mut s.compress, Param::Gain => &mut s.gain_db, Param::Body => &mut s.body, Param::Horn => &mut s.horn } = v;
                 let p = self.params();
                 self.send(Cmd::Tweak(p)); self.changed()
             }
@@ -438,7 +447,7 @@ mod tests {
         tx.send(Msg::Preset(1)).unwrap();
         wait(&|v| v.cfg.preset == 1);
         tx.send(Msg::Link("kein link".into())).unwrap();
-        wait(&|v| v.message.contains("https://"));
+        wait(&|v| v.link.contains("https://"));
         tx.send(Msg::Mute).unwrap();
         wait(&|v| v.muted);
         // Ohne Gerät: klare Meldung statt hängender Wiedergabe

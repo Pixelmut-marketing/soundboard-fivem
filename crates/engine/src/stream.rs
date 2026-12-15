@@ -4,7 +4,8 @@ use crate::{decode::HEADER, db_to_lin};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{fs::File, io::{Read, Seek, SeekFrom}, path::Path, sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering::*}, mpsc}, time::Duration};
 
-const RING: usize = 96_000; // 0,5 s Stereo
+/// 2 s Stereo: überbrückt auch eine träge Platte, während das Spiel lädt
+const RING: usize = 192_000;
 /// Länge des Anfangs im Arbeitsspeicher (0,25 s).
 pub const HEAD_FRAMES: usize = 12_000;
 

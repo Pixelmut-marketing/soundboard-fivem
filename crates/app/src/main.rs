@@ -35,12 +35,12 @@ fn open_url(u: &str) {
 fn note(builtin: Option<u8>) -> &'static str {
     match builtin {
         Some(0) => "Deine Stimme, sauber, ohne Effekt",
-        Some(1) => "Tief verfremdet, gut verständlich",
+        Some(1) => "Unkenntlich tief, wie ein anonymer Zeuge",
         Some(2) => "Höher und heller",
-        Some(3) => "Tiefer und voller",
+        Some(3) => "Tiefer und voller, mit mehr Brust",
         Some(4) => "Durchsage über einen Trichter",
         Some(5) => "Funk mit Rauschen und Klick",
-        Some(6) => "Funk mit Rotorgeräusch",
+        Some(6) => "Funk aus dem Hubschrauber",
         _ => "Eigene Einstellung",
     }
 }
@@ -61,6 +61,9 @@ fn apply(a: &mut App) {
     w.set_muted(v.muted);
     w.set_message(s(&v.message));
     w.set_busy(v.busy);
+    w.set_link_note(s(&v.link));
+    w.set_linking(v.linking);
+    w.set_installing(v.installing);
     w.set_capture(s(target_name(&v.capture)));
 
     let mut pages: Vec<String> = vec![ALL.into()];
@@ -77,9 +80,10 @@ fn apply(a: &mut App) {
     w.set_songs(ModelRc::new(VecModel::from(c.songs.iter().map(|x| SongItem { id: x.id as i32, title: s(&x.title), time: s(clock(x.seconds)), playing: playing == Some(x.id) }).collect::<Vec<_>>())));
     if let Some(x) = c.sounds.iter().find(|x| x.id == a.sel) { w.set_edit(Edit { id: x.id as i32, name: s(&x.name), page: s(&x.page), key: key(&x.key), db: x.db }) }
     let p = &c.presets[c.preset];
-    w.set_voice(Voice { index: c.preset as i32, name: s(&p.name), key: key(&p.key), builtin: p.builtin.is_some(), pitch: p.pitch, formant: p.formant, low: p.low_cut, high: if p.high_cut <= 0.0 { 12_000.0 } else { p.high_cut },
-        drive: p.drive, presence: p.presence, noise: p.noise, squelch: p.squelch, rotor: p.rotor, compress: p.compress, gain: p.gain_db });
-    w.set_mix(Mix { mic: c.mic_db, music: c.music_db, sounds: c.sounds_db, monitor: c.monitor_db, reverb: c.reverb, size: c.reverb_size, gate_db: c.gate_db, self_listen: c.self_listen, gate: c.gate, auto: c.auto_level, duck: c.duck, light: c.light, tray: c.close_to_tray });
+    w.set_voice(Voice { index: c.preset as i32, kind: p.builtin.map(|b| b as i32).unwrap_or(-1), name: s(&p.name), note: s(note(p.builtin)), key: key(&p.key), builtin: p.builtin.is_some(),
+        pitch: p.pitch, formant: p.formant, low: p.low_cut, high: if p.high_cut <= 0.0 { 12_000.0 } else { p.high_cut },
+        drive: p.drive, presence: p.presence, noise: p.noise, squelch: p.squelch, rotor: p.rotor, compress: p.compress, gain: p.gain_db, body: p.body, horn: p.horn });
+    w.set_mix(Mix { mic: c.mic_db, music: c.music_db, sounds: c.sounds_db, monitor: c.monitor_db, reverb: c.reverb, size: c.reverb_size, self_listen: c.self_listen, gate: c.gate, auto: c.auto_level, duck: c.duck, light: c.light, tray: c.close_to_tray });
     let r = &v.running;
     w.set_setup(Setup { cable: s(r.cable.as_deref().unwrap_or("")), mic: s(r.mic.as_deref().unwrap_or("")), head: s(r.headphones.as_deref().unwrap_or("")), problem: s(r.problem.as_deref().unwrap_or("")),
         sync: s(c.sync.map(|x| format!("{:.0} ms ausgeglichen", x / engine::FS * 1000.0)).unwrap_or(NOT_MEASURED.into())), tools: v.tools, recording: v.recording, calibrating: v.calibrating, has_rec: v.has_recording,
@@ -167,13 +171,13 @@ fn create() -> Result<(), slint::PlatformError> {
     w.on_select_page(|p| { with(|a| { a.page = p.to_string(); apply(a) }); });
     w.on_preset(|i| send(Msg::Preset(i as usize)));
     w.on_param(|n, v| {
-        let p = match n.as_str() { "pitch" => Param::Pitch, "formant" => Param::Formant, "low" => Param::LowCut, "high" => Param::HighCut, "drive" => Param::Drive, "presence" => Param::Presence, "noise" => Param::Noise, "squelch" => Param::Squelch, "rotor" => Param::Rotor, "compress" => Param::Compress, _ => Param::Gain };
+        let p = match n.as_str() { "pitch" => Param::Pitch, "formant" => Param::Formant, "low" => Param::LowCut, "high" => Param::HighCut, "drive" => Param::Drive, "presence" => Param::Presence, "noise" => Param::Noise, "squelch" => Param::Squelch, "rotor" => Param::Rotor, "compress" => Param::Compress, "body" => Param::Body, "horn" => Param::Horn, _ => Param::Gain };
         // Regler ganz rechts bedeutet: Höhen nicht abschneiden
         send(Msg::Param(p, if matches!(p, Param::HighCut) && v >= 12_000.0 { 0.0 } else { v }))
     });
     w.on_voice_action(|n| { let i = with(|a| a.view.as_ref().map(|v| v.cfg.preset)).flatten(); if let Some(i) = i { send(match n.as_str() { "new" => Msg::NewPreset, "reset" => Msg::ResetPreset(i), _ => Msg::DeletePreset(i) }) } });
     w.on_rename_preset(|t| { let i = with(|a| a.view.as_ref().map(|v| v.cfg.preset)).flatten(); if let Some(i) = i { send(Msg::RenamePreset(i, t.to_string())) } });
-    w.on_level(|n, v| send(Msg::Level(match n.as_str() { "mic" => Level::Mic, "music" => Level::Music, "sounds" => Level::Sounds, "monitor" => Level::Monitor, "reverb" => Level::Reverb, "size" => Level::ReverbSize, _ => Level::Gate }, v)));
+    w.on_level(|n, v| { let l = match n.as_str() { "mic" => Level::Mic, "music" => Level::Music, "sounds" => Level::Sounds, "monitor" => Level::Monitor, "reverb" => Level::Reverb, "size" => Level::ReverbSize, _ => return }; send(Msg::Level(l, v)) });
     w.on_toggle(|n| send(Msg::Toggle(match n.as_str() { "self" => Toggle::SelfListen, "gate" => Toggle::Gate, "auto" => Toggle::AutoLevel, "duck" => Toggle::Duck, "light" => Toggle::Light, _ => Toggle::CloseToTray })));
     w.on_stop_all(|| send(Msg::StopAll));
     w.on_mute(|| send(Msg::Mute));
@@ -276,12 +280,10 @@ fn shots() {
     let dir = std::env::var("SHOT").expect("SHOT");
     let step = Rc::new(std::cell::Cell::new(0));
     let t = Box::leak(Box::new(Timer::default()));
-    // Name, Breite, Höhe, Bereich, Sound bearbeiten, Stimme anpassen, hell
-    let views: &[(&str, u32, u32, i32, bool, bool, bool)] = &[("sounds", 1080, 720, 0, false, false, false), ("sound-bearbeiten", 1080, 720, 0, true, false, false),
-        ("stimme", 1080, 720, 1, false, false, false), ("stimme-anpassen", 1080, 720, 1, false, true, false), ("musik", 1080, 720, 2, false, false, false),
-        ("musik-laeuft", 1080, 720, 2, false, false, false), ("sounds-mit-musik", 1080, 720, 0, false, false, false), ("einrichten", 1280, 900, 3, false, false, false),
-        ("klein", 820, 600, 0, false, false, false), ("klein-stimme", 820, 600, 1, false, false, false), ("klein-musik", 820, 600, 2, false, false, false), ("klein-einrichten", 820, 600, 3, false, false, false),
-        ("gross", 1920, 1080, 0, false, false, false), ("hell", 1080, 720, 0, false, false, true), ("hell-musik", 1080, 720, 2, false, false, true)];
+    // Name, Breite, Höhe, Einrichten offen, Sound bearbeiten, Stimme anpassen, hell
+    let views: &[(&str, u32, u32, i32, bool, bool, bool)] = &[("haupt", 1240, 780, 0, false, false, false), ("musik-laeuft", 1240, 780, 0, false, false, false),
+        ("sound-bearbeiten", 1240, 780, 0, true, false, false), ("feinabstimmung", 1240, 780, 0, false, true, false), ("einrichten", 1240, 780, 3, false, false, false),
+        ("klein", 1000, 620, 0, false, false, false), ("gross", 1920, 1080, 0, false, false, false), ("hell", 1240, 780, 0, false, false, true)];
     t.start(TimerMode::Repeated, Duration::from_millis(500), move || {
         let i = step.get();
         step.set(i + 1);
@@ -294,7 +296,7 @@ fn shots() {
                 w.set_view(v.3); w.set_editing(v.4); w.set_tuning(v.5); w.global::<T>().set_light(v.6);
                 if v.4 { w.invoke_select_sound(1); }
                 // Laufende Musik nur für das Foto vorgeben
-                let on = v.0.contains("laeuft") || v.0.contains("mit-musik");
+                let on = v.0.contains("laeuft") || v.0 == "gross";
                 w.set_song_on(on); w.set_song_paused(false); w.set_song_title(s(if on { "Bohemian Rhapsody (Karaoke-Version)" } else { "" }));
                 w.set_song_pos(s("1:23")); w.set_song_len(s("5:55")); w.set_song_progress(if on { 0.23 } else { 0.0 });
             }

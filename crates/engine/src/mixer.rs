@@ -1,6 +1,6 @@
 //! Der Mischer. Läuft im Takt des virtuellen Kabels, ohne Speicheranforderung und ohne Sperren.
-use crate::{FS, RATE, TARGET_LUFS, biquad::Biquad, calib::Calibration, db_to_lin,
-    dynamics::{Gate, LOOKAHEAD, Leveler, Limiter}, fx::{VoiceChain, VoiceParams}, reverb::Reverb, stream::Voice};
+use crate::{FS, RATE, TARGET_LUFS, biquad::Biquad, calib::Calibration, db_to_lin, denoise::{self, Denoiser},
+    dynamics::{LOOKAHEAD, Leveler, Limiter}, fx::{VoiceChain, VoiceParams}, reverb::Reverb, stream::Voice};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::{Arc, atomic::{AtomicBool, AtomicU32, Ordering::Relaxed}};
 
@@ -13,7 +13,8 @@ const XFADE: f32 = 1.0 / 1440.0; // 30 ms
 pub struct Settings {
     pub mic_db: f32, pub music_db: f32, pub sounds_db: f32, pub monitor_db: f32,
     pub mic_mute: bool, pub self_listen: bool,
-    pub gate: bool, pub gate_db: f32, pub auto_level: bool,
+    /// Störgeräusche entfernen und ohne Sprache stumm
+    pub gate: bool, pub auto_level: bool,
     pub reverb: f32, pub reverb_size: f32,
     /// 0 = aus, sonst Absenkung der Musik beim Sprechen in dB
     pub duck_db: f32,
@@ -23,7 +24,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self { mic_db: 0.0, music_db: -2.0, sounds_db: 0.0, monitor_db: 0.0, mic_mute: false, self_listen: false,
-               gate: true, gate_db: -50.0, auto_level: true, reverb: 0.0, reverb_size: 0.5, duck_db: 0.0, sync: 0.0 }
+               gate: true, auto_level: true, reverb: 0.0, reverb_size: 0.5, duck_db: 0.0, sync: 0.0 }
     }
 }
 
@@ -87,7 +88,7 @@ impl Smooth { #[inline] fn to(&mut self, t: f32) -> f32 { self.0 += (t - self.0)
 pub struct Mixer {
     cmd: Consumer<Cmd>, ev: Producer<Event>, meters: Arc<Meters>,
     s: Settings, g_mic: Smooth, g_music: Smooth, g_sounds: Smooth, g_mon: Smooth, g_self: Smooth, g_duck: Smooth, g_rev: Smooth,
-    hp: Biquad, gate: Gate, lev: Leveler,
+    hp: Biquad, dn: Box<Denoiser>, open: bool, lev: Leveler,
     chain: [VoiceChain; 2], act: usize, xf: f32, pending: Option<VoiceParams>,
     rev: Reverb, rev_tail: u32,
     slots: [Option<Box<Voice>>; SLOTS], music: Option<u32>,
@@ -104,7 +105,7 @@ pub fn mixer() -> (Mixer, Handle) {
     let m = Mixer {
         cmd: crx, ev: etx, meters: meters.clone(), s: Settings::default(),
         g_mic: Smooth(1.0), g_music: Smooth(0.0), g_sounds: Smooth(1.0), g_mon: Smooth(1.0), g_self: Smooth(0.0), g_duck: Smooth(1.0), g_rev: Smooth(0.0),
-        hp: Biquad::highpass(FS, 75.0), gate: Gate::new(), lev: Leveler::new(TARGET_LUFS),
+        hp: Biquad::highpass(FS, 90.0), dn: Box::new(Denoiser::new()), open: false, lev: Leveler::new(TARGET_LUFS),
         chain: [VoiceChain::new(), VoiceChain::new()], act: 0, xf: 1.0, pending: None,
         rev: Reverb::new(), rev_tail: 0,
         slots: [const { None }; SLOTS], music: None,
@@ -132,8 +133,6 @@ impl Mixer {
         while let Ok(c) = self.cmd.pop() {
             match c {
                 Cmd::Settings(s) => {
-                    self.gate.enabled = s.gate;
-                    self.gate.set_threshold(s.gate_db);
                     self.lev.enabled = s.auto_level;
                     self.s = s;
                 }
@@ -193,7 +192,7 @@ impl Mixer {
         }
 
         // Musik im Mix für die anderen um Hörweg plus Effektlaufzeit verzögern
-        let want = (self.s.sync + self.chain[self.act].params().latency() as f32).clamp(0.0, (DELAY - MAX_BLOCK) as f32);
+        let want = (self.s.sync + (self.chain[self.act].params().latency() + self.voice_latency()) as f32).clamp(0.0, (DELAY - MAX_BLOCK) as f32);
         if self.sync_fade >= 1.0 && (want - self.sync_cur).abs() >= 1.0 { self.sync_next = want; self.sync_fade = 0.0; }
 
         let (t_mic, t_mus, t_snd, t_mon) = (if self.s.mic_mute { 0.0 } else { db_to_lin(self.s.mic_db) }, db_to_lin(self.s.music_db), db_to_lin(self.s.sounds_db), db_to_lin(self.s.monitor_db));
@@ -208,8 +207,8 @@ impl Mixer {
 
             // Stimme
             let x = self.hp.run(raw);
-            let x = self.gate.run(x);
-            let open = self.gate.is_open();
+            let (x, open) = if self.s.gate { let y = self.dn.run(x); (y, self.dn.is_open()) } else { (x, true) };
+            self.open = open;
             let x = self.lev.run(x, open);
             let mut y = self.chain[self.act].run(x, open);
             if self.xf < 1.0 {
@@ -276,8 +275,10 @@ impl Mixer {
         }
         let m = &self.meters;
         peak(&m.mic, pk_mic); peak(&m.voice, pk_v); peak(&m.music, pk_m); peak(&m.sounds, pk_s); peak(&m.out, pk_o);
-        m.voice_open.store(self.gate.is_open(), Relaxed);
+        m.voice_open.store(self.open, Relaxed);
     }
     /// Laufzeit des Mischers in Samples, ohne Stimmeffekt.
     pub const fn latency() -> usize { LOOKAHEAD }
+    /// Zusätzliche Laufzeit der Stimme durch den Störgeräuschfilter.
+    fn voice_latency(&self) -> usize { if self.s.gate { denoise::LATENCY } else { 0 } }
 }

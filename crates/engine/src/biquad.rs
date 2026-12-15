@@ -32,6 +32,24 @@ impl Biquad {
         let al = s / (2.0 * q);
         self.set(1.0 + al * a, -2.0 * c, 1.0 - al * a, 1.0 + al / a, -2.0 * c, 1.0 - al / a);
     }
+    /// Tiefenregal (Steilheit 1): hebt oder senkt alles unterhalb von `f`.
+    pub fn set_lowshelf(&mut self, fs: f32, f: f32, db: f32) {
+        let a = 10f32.powf(db / 40.0);
+        let w = 2.0 * PI * (f / fs).min(0.49);
+        let (s, c) = w.sin_cos();
+        let al = s / 2.0 * SQRT_2;
+        let k = 2.0 * a.sqrt() * al;
+        self.set(a * ((a + 1.0) - (a - 1.0) * c + k), 2.0 * a * ((a - 1.0) - (a + 1.0) * c), a * ((a + 1.0) - (a - 1.0) * c - k),
+                 (a + 1.0) + (a - 1.0) * c + k, -2.0 * ((a - 1.0) + (a + 1.0) * c), (a + 1.0) + (a - 1.0) * c - k);
+    }
+    pub fn bandpass(fs: f32, f: f32, q: f32) -> Self {
+        let mut b = Self::default();
+        let w = 2.0 * PI * (f / fs).min(0.49);
+        let (s, c) = w.sin_cos();
+        let al = s / (2.0 * q);
+        b.set(al, 0.0, -al, 1.0 + al, -2.0 * c, 1.0 - al);
+        b
+    }
     pub fn lowpass(fs: f32, f: f32) -> Self { let mut b = Self::default(); b.set_lowpass(fs, f, 1.0 / SQRT_2); b }
     pub fn highpass(fs: f32, f: f32) -> Self { let mut b = Self::default(); b.set_highpass(fs, f, 1.0 / SQRT_2); b }
     /// Direkte Koeffizienten (normiert auf a0 = 1), z. B. für die K-Bewertung.

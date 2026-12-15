@@ -15,7 +15,11 @@ const DN: usize = 1024;
 pub struct Shifter {
     inp: Vec<f32>, low: Vec<f32>, out: Vec<f32>, n: u64,
     dec: Vec<f32>, dn: usize, lp: [Biquad; 2],
-    period: f32, voiced: bool,
+    period: f32, voiced: bool, jump: u32,
+    /// Die letzte Marke saß auf stimmhaftem Signal: die nächste wird daran ausgerichtet
+    locked: bool,
+    /// Gemessener Abstand der letzten zwei Marken: die wirkliche Periode, auf Bruchteile genau
+    local: f64,
     mark: f64,  // letzte Analysemarke (Eingangszeit)
     ts: f64,    // nächste Synthesemarke (Eingangszeit)
     pub ratio: f32, pub formant: f32,
@@ -26,13 +30,15 @@ impl Shifter {
         Self {
             inp: vec![0.0; N], low: vec![0.0; N], out: vec![0.0; N], n: N as u64,
             dec: vec![0.0; DN], dn: 0, lp: [Biquad::lowpass(FS, 900.0); 2],
-            period: 240.0, voiced: false, mark: N as f64, ts: N as f64, ratio: 1.0, formant: 1.0,
+            period: 240.0, voiced: false, jump: 0, locked: false, local: 240.0, mark: N as f64, ts: N as f64, ratio: 1.0, formant: 1.0,
         }
     }
     pub fn reset(&mut self) {
         self.inp.fill(0.0); self.low.fill(0.0); self.out.fill(0.0); self.dec.fill(0.0);
         self.lp.iter_mut().for_each(Biquad::reset);
         self.voiced = false;
+        self.locked = false;
+        self.jump = 0;
         self.period = 240.0;
         self.ts = self.n as f64;
         self.mark = self.n as f64;
@@ -57,7 +63,8 @@ impl Shifter {
             r[lag] = 2.0 * c / (ex + e + 1e-9);
             if lag >= LAG_MIN { best = best.max(r[lag]); }
         }
-        if best < 0.6 { self.voiced = false; return; }
+        // Hysterese: einmal stimmhaft, bleibt es bei leicht schwächerer Periodizität
+        if best < if self.voiced { 0.5 } else { 0.65 } { self.voiced = false; return; }
         // erster lokaler Gipfel nahe am Maximum, vermeidet Oktavfehler
         let mut pick = 0;
         for lag in LAG_MIN..LAG_MAX {
@@ -68,6 +75,12 @@ impl Shifter {
         let d = a - 2.0 * b + c;
         let off = if d.abs() > 1e-9 { (0.5 * (a - c) / d).clamp(-0.5, 0.5) } else { 0.0 };
         let p = (pick as f32 + off) * DEC as f32;
+        if self.voiced && (p / self.period - 1.0).abs() >= 0.2 {
+            // Sprünge wie Oktavfehler erst übernehmen, wenn sie sich bestätigen
+            self.jump += 1;
+            if self.jump < 2 { return; }
+        }
+        self.jump = 0;
         self.period = if self.voiced && (p / self.period - 1.0).abs() < 0.2 { self.period + (p - self.period) * 0.6 } else { p };
         self.voiced = true;
     }
@@ -85,32 +98,65 @@ impl Shifter {
         ((c3 * t + c2) * t + c1) * t + b
     }
 
+    #[inline]
+    fn lo(&self, i: i64) -> f32 { self.low[(i as u64 & MASK) as usize] }
+
+    /// Stimmeinsatz: Marke auf den stärksten Gipfel der Periode setzen.
+    fn peak(&self, guess: f64, p: f64) -> f64 {
+        let c = guess.round() as i64;
+        let s = (p * 0.5) as i64;
+        let (mut bi, mut bv) = (0, f32::MIN);
+        for k in -s..=s { if c + k >= self.n as i64 { break } let v = self.lo(c + k); if v > bv { bv = v; bi = k; } }
+        (c + bi) as f64
+    }
+
+    /// Nächste Marke so legen, dass die Periode der vorigen am ähnlichsten ist.
+    /// Dadurch passen die Körner phasengleich aufeinander, die Obertöne bleiben sauber statt rau.
+    fn align(&self, prev: f64, guess: f64, p: f64) -> f64 {
+        let (pr, c) = (prev.round() as i64, guess.round() as i64);
+        let h = (p * 0.5) as i64;
+        let s = ((p * 0.12) as i64).clamp(2, 40);
+        if c + s + h >= self.n as i64 { return guess }
+        let ea: f32 = (-h..=h).map(|j| self.lo(pr + j).powi(2)).sum();
+        let peak = (-h..=h).map(|j| self.lo(c + j).abs()).fold(1e-9f32, f32::max);
+        let mut r = [0f32; 81];
+        let (mut bi, mut bv) = (0i64, f32::MIN);
+        for k in -s..=s {
+            let (mut cc, mut eb) = (0f32, 0f32);
+            for j in -h..=h { let (a, b) = (self.lo(pr + j), self.lo(c + k + j)); cc += a * b; eb += b * b; }
+            // leichte Neigung zum Gipfel, damit die Marken nicht auf die Flanke wandern
+            let v = cc / (ea * eb + 1e-12).sqrt() + 0.08 * self.lo(c + k) / peak;
+            r[(k + s) as usize] = v;
+            if v > bv { bv = v; bi = k; }
+        }
+        let i = (bi + s) as usize;
+        let off = if i > 0 && i < (2 * s) as usize {
+            let (a, b, d) = (r[i - 1], r[i], r[i + 1]);
+            let q = a - 2.0 * b + d;
+            if q < -1e-9 { (0.5 * (a - d) / q).clamp(-0.5, 0.5) } else { 0.0 }
+        } else { 0.0 };
+        (c + bi) as f64 + off as f64
+    }
+
     fn grain(&mut self) {
         let f = self.formant.clamp(0.5, 2.0) as f64;
         let maxp = (LATENCY as f64 - 16.0) / (1.15 + 1.0 / f);
-        let p = if self.voiced { (self.period as f64).min(maxp) } else { 240.0 };
+        let est = if self.voiced { (self.period as f64).min(maxp) } else { 240.0 };
         // Analysemarke in Periodenschritten bis höchstens ts führen
-        while self.mark + p <= self.ts {
-            let mut m = self.mark + p;
-            if self.voiced {
-                let s = (p * 0.12) as i64;
-                let (c, mut bi, mut bv) = (m.round() as i64, 0, f32::MIN);
-                for k in -s..=s {
-                    let idx = c + k;
-                    if idx >= self.n as i64 { break; }
-                    let v = self.low[(idx as u64 & MASK) as usize] - (k as f32 / (s.max(1) as f32)).powi(2) * 1e-4;
-                    if v > bv { bv = v; bi = k; }
-                }
-                // Gipfel zwischen den Samples, sonst wackelt die Periode um ein Sample
-                let g = |k: i64| self.low[((c + k) as u64 & MASK) as usize];
-                let (a, b, d) = (g(bi - 1), g(bi), g(bi + 1));
-                let q = a - 2.0 * b + d;
-                let off = if q < -1e-9 { (0.5 * (a - d) / q).clamp(-0.5, 0.5) } else { 0.0 };
-                m = (c + bi) as f64 + off as f64;
-            }
+        while self.mark + est <= self.ts {
+            let guess = self.mark + est;
+            let m = if !self.voiced { self.locked = false; guess }
+                else if self.locked { self.align(self.mark, guess, est) }
+                else { self.locked = true; self.peak(guess, est) };
+            if self.locked { self.local = (m - self.mark).clamp(est * 0.8, est * 1.25); }
             self.mark = m;
         }
+        // Abstand der Körner aus den Marken statt aus der groben Schätzung: kein zusätzliches Zittern
+        let p = if self.voiced && self.locked { self.local.min(maxp) } else { est };
         let ratio = if self.voiced { self.ratio.clamp(0.4, 2.5) as f64 } else { 1.0 };
+        // Stimmlose Laute (s, f, sch, Atem) unverändert durchreichen: Körner mit verschobener Klangfarbe
+        // würden ihnen ein Schnarren im Kornabstand aufprägen
+        let f = if self.voiced { f } else { 1.0 };
         let half = p / f;
         let spacing = p / ratio;
         let gain = (spacing / half) as f32;
