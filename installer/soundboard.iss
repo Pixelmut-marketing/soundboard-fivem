@@ -32,3 +32,26 @@ Name: "{autoprograms}\Soundboard"; Filename: "{app}\soundboard.exe"
 Name: "{autodesktop}\Soundboard"; Filename: "{app}\soundboard.exe"; Tasks: desktop
 [Run]
 Filename: "{app}\soundboard.exe"; Description: "Soundboard starten"; Flags: nowait postinstall skipifsilent
+[Code]
+{ Das Soundboard läuft nach dem Schließen des Fensters im Infobereich weiter und hat dann kein Fenster,
+  das Windows zum Beenden auffordern könnte. Deshalb beendet es Setup und Deinstallation selbst, sonst
+  lässt sich soundboard.exe nicht ersetzen oder löschen (Zugriff verweigert, Code 5). }
+procedure StopSoundboard();
+var
+  R: Integer;
+begin
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM soundboard.exe', '', SW_HIDE, ewWaitUntilTerminated, R);
+  if R = 0 then Sleep(800);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopSoundboard();
+  Result := '';
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  StopSoundboard();
+  Result := True;
+end;
