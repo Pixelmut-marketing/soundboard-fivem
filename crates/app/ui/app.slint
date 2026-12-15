@@ -2,15 +2,15 @@ import { T, Txt, Head, Btn, Switch, Fader, Field, KeyBtn, Ico, Badge, Tab, Label
 export { T }
 
 export struct SoundItem { id: int, name: string, key: string, time: string, progress: float, playing: bool }
-export struct PresetItem { name: string, note: string, key: string, active: bool }
+export struct PresetItem { index: int, name: string, note: string, key: string, active: bool }
 export struct SongItem { id: int, title: string, time: string, playing: bool }
 export struct DevItem { id: string, name: string, active: bool }
 export struct Edit { id: int, name: string, page: string, key: string, db: float }
 // kind: Nummer der mitgelieferten Stimme, -1 = eigene
 export struct Voice { index: int, kind: int, name: string, note: string, key: string, builtin: bool, pitch: float, formant: float, low: float, high: float, drive: float, presence: float,
-    noise: float, squelch: float, rotor: float, compress: float, gain: float, body: float, horn: float }
+    noise: float, squelch: float, rotor: float, compress: float, gain: float, body: float, horn: float, space: float, device: float }
 export struct Mix { mic: float, music: float, sounds: float, monitor: float, reverb: float, size: float, self-listen: bool, echo: bool, gate: bool, auto: bool, duck: bool, light: bool, tray: bool }
-export struct Setup { cable: string, mic: string, head: string, problem: string, sync: string, sync-ok: bool, measured: bool, tools: bool, recording: bool, calibrating: bool, has-rec: bool, key-stop: string, key-mute: string, key-music: string }
+export struct Setup { cable: string, mic: string, head: string, problem: string, sync: string, sync-ok: bool, measured: bool, tools: bool, recording: bool, calibrating: bool, has-rec: bool, key-stop: string, key-mute: string, key-music: string, deck: bool }
 
 // Kleine Überschrift einer Spalte, gesperrt gesetzt
 component Cap inherits Txt {
@@ -92,6 +92,8 @@ component AddPad inherits Rectangle {
 // Stimme zum Anklicken. Doppelklick öffnet die Feinabstimmung.
 component Chip inherits Rectangle {
     in property <PresetItem> p;
+    /// Zeichen vor dem Namen, solange die Kachel nicht gewählt ist
+    in property <string> icon;
     callback pick;
     callback tune;
     border-radius: 8px;
@@ -101,7 +103,8 @@ component Chip inherits Rectangle {
     animate background, border-color { duration: 90ms; }
     t := TouchArea { mouse-cursor: pointer; clicked => { root.pick(); } double-clicked => { root.tune(); } }
     if root.p.active: Rectangle { x: 11px; y: (parent.height - 6px) / 2; width: 6px; height: 6px; border-radius: 3px; background: T.accent; }
-    Txt { x: root.p.active ? 24px : 12px; width: parent.width - self.x - (root.p.key != "" ? 52px : 10px); height: 100%; font-size: 14px;
+    if !root.p.active && root.icon != "": Ico { x: 12px; y: (parent.height - 12px) / 2; size: 12px; kind: root.icon; tint: t.has-hover ? T.text : T.dim; }
+    Txt { x: root.p.active ? 24px : root.icon != "" ? 32px : 12px; width: parent.width - self.x - (root.p.key != "" ? 52px : 10px); height: 100%; font-size: 14px;
         text: root.p.name; color: root.p.active ? T.accent : t.has-hover ? T.text : T.text; }
     if root.p.key != "": Badge { x: parent.width - self.width - 8px; y: (parent.height - self.height) / 2; text: root.p.key; }
 }
@@ -212,6 +215,8 @@ export component AppWindow inherits Window {
     in property <[SoundItem]> sounds;
     in property <int> sound-total;
     in property <[PresetItem]> presets;
+    /// Grundzustand ohne Effekt (Klar), als eigener Knopf über den Effekten
+    in property <PresetItem> clean;
     in property <[SongItem]> songs;
     in property <Edit> edit;
     in property <Voice> voice;
@@ -309,6 +314,15 @@ export component AppWindow inherits Window {
                 }
                 Txt { height: 22px; font-size: 13px; color: T.dim; text: root.voice.note; }
                 Rectangle { height: 6px; }
+                // Effekt beenden: führt immer zurück zur eigenen Stimme, auch per Taste
+                Chip {
+                    height: 42px;
+                    p: { index: root.clean.index, name: root.clean.active ? "Ohne Effekt" : "Effekt beenden", note: "", key: root.clean.key, active: root.clean.active };
+                    icon: "close";
+                    pick => { root.preset(root.clean.index); }
+                    tune => { root.preset(root.clean.index); root.tuning = true; }
+                }
+                Rectangle { height: 6px; }
                 Rectangle {
                     // so hoch wie die Stimmen, bei vielen eigenen Stimmen scrollbar
                     preferred-height: ceil(root.presets.length / 2) * 48px;
@@ -324,8 +338,8 @@ export component AppWindow inherits Window {
                             x: mod(i, 2) * (vg.tw + vg.gap); y: floor(i / 2) * (vg.th + vg.gap);
                             width: vg.tw; height: vg.th;
                             p: p;
-                            pick => { root.preset(i); }
-                            tune => { root.preset(i); root.tuning = true; }
+                            pick => { root.preset(p.index); }
+                            tune => { root.preset(p.index); root.tuning = true; }
                         }
                     }
                 }
@@ -334,11 +348,12 @@ export component AppWindow inherits Window {
                 VerticalLayout {
                     height: 92px; spacing: 4px;
                     if root.kind == 0: Txt { height: 92px; font-size: 13px; color: T.faint; wrap: word-wrap; vertical-alignment: top;
-                        text: "Deine echte Stimme, ohne Effekt. Für eine andere Stimme klickst du oben einfach eine an."; }
+                        text: "Deine echte Stimme. Für einen Effekt klickst du oben eine Stimme an."; }
                     if root.kind < 0 || (root.kind >= 1 && root.kind <= 3): Fader { label: "Tonhöhe"; lo: -12; hi: 12; unit: " HT"; sign: true; zero: "normal"; value: root.voice.pitch; moved(v) => { root.param("pitch", v); } }
-                    if root.kind < 0 || (root.kind >= 1 && root.kind <= 3): Fader { label: "Klangfarbe"; lo: -8; hi: 8; sign: true; zero: "normal"; value: root.voice.formant; moved(v) => { root.param("formant", v); } }
+                    if root.kind == 1: Fader { label: "Stimmverzerrer"; step: 0.01; scale: 100; unit: " %"; zero: "aus"; value: root.voice.device; moved(v) => { root.param("device", v); } }
+                    if root.kind < 0 || (root.kind >= 2 && root.kind <= 3): Fader { label: "Klangfarbe"; lo: -8; hi: 8; sign: true; zero: "normal"; value: root.voice.formant; moved(v) => { root.param("formant", v); } }
                     if root.kind == 4: Fader { label: "Verzerrung"; step: 0.01; scale: 100; unit: " %"; zero: "aus"; value: root.voice.drive; moved(v) => { root.param("drive", v); } }
-                    if root.kind == 4: Fader { label: "Trichter"; step: 0.01; scale: 100; unit: " %"; zero: "aus"; value: root.voice.horn; moved(v) => { root.param("horn", v); } }
+                    if root.kind == 4: Fader { label: "Hall im Freien"; step: 0.01; scale: 100; unit: " %"; zero: "aus"; value: root.voice.space; moved(v) => { root.param("space", v); } }
                     if root.kind == 5: Fader { label: "Rauschen"; step: 0.01; scale: 100; unit: " %"; zero: "aus"; value: root.voice.noise; moved(v) => { root.param("noise", v); } }
                     if root.kind == 5: Fader { label: "Funkklick"; step: 0.01; scale: 100; unit: " %"; zero: "aus"; value: root.voice.squelch; moved(v) => { root.param("squelch", v); } }
                     if root.kind == 6: Fader { label: "Rotor"; step: 0.01; scale: 100; unit: " %"; zero: "aus"; value: root.voice.rotor; moved(v) => { root.param("rotor", v); } }
@@ -538,7 +553,7 @@ export component AppWindow inherits Window {
 
     // ── Feinabstimmung der Stimme ──
     if root.tuning: Modal {
-        w: 680px; h: 640px;
+        w: 680px; h: root.kind == 0 ? 250px : 640px;
         close => { root.tuning = false; }
         Flickable {
             x: 0; y: 0; width: 100%; height: 100%;
@@ -546,9 +561,16 @@ export component AppWindow inherits Window {
             tv := VerticalLayout {
                 x: 0; y: 0; width: parent.width;
                 padding: 24px; padding-top: 12px; spacing: 2px;
-                PanelHead { text: root.voice.name; sub: root.voice.note; close => { root.tuning = false; } }
+                PanelHead { text: root.kind == 0 ? "Ohne Effekt" : root.voice.name; sub: root.voice.note; close => { root.tuning = false; } }
+                // Ohne Effekt gibt es nichts einzustellen, nur die Taste zum Beenden aller Effekte
+                if root.kind == 0: VerticalLayout {
+                    spacing: 10px; padding-top: 8px; alignment: start;
+                    Txt { font-size: 13px; color: T.dim; wrap: word-wrap;
+                        text: "Mit dieser Taste beendest du jeden Effekt sofort, auch mitten im Spiel. Deine Stimme klingt dann wieder ganz normal."; }
+                    KeyBtn { key: root.voice.key; waiting: root.capture == "preset"; available: root.hotkeys; set => { root.capture-key("preset"); } clear => { root.clear-key("preset"); } }
+                }
                 if !root.voice.builtin: Field { hint: "Name"; value: root.voice.name; key: root.voice.index; edited(t) => { root.rename-preset(t); } }
-                HorizontalLayout {
+                if root.kind != 0: HorizontalLayout {
                     spacing: 32px;
                     VerticalLayout {
                         horizontal-stretch: 1; spacing: 2px; alignment: start;
@@ -569,7 +591,8 @@ export component AppWindow inherits Window {
                         Head { text: "Effekte"; }
                         Fader { label: "Verzerrung"; step: 0.01; scale: 100; unit: " %"; zero: "aus"; value: root.voice.drive; moved(v) => { root.param("drive", v); } }
                         Fader { label: "Mitten betonen"; step: 0.01; scale: 100; unit: " %"; zero: "aus"; value: root.voice.presence; moved(v) => { root.param("presence", v); } }
-                        Fader { label: "Trichter"; step: 0.01; scale: 100; unit: " %"; zero: "aus"; value: root.voice.horn; moved(v) => { root.param("horn", v); } }
+                        Fader { label: "Stimmverzerrer"; step: 0.01; scale: 100; unit: " %"; zero: "aus"; value: root.voice.device; moved(v) => { root.param("device", v); } }
+                        Fader { label: "Hall im Freien"; step: 0.01; scale: 100; unit: " %"; zero: "aus"; value: root.voice.space; moved(v) => { root.param("space", v); } }
                         Fader { label: "Verdichtung"; step: 0.01; scale: 100; unit: " %"; zero: "aus"; value: root.voice.compress; moved(v) => { root.param("compress", v); } }
                         Fader { label: "Rauschen"; step: 0.01; scale: 100; unit: " %"; zero: "aus"; value: root.voice.noise; moved(v) => { root.param("noise", v); } }
                         Fader { label: "Funkklick"; step: 0.01; scale: 100; unit: " %"; zero: "aus"; value: root.voice.squelch; moved(v) => { root.param("squelch", v); } }
@@ -579,7 +602,7 @@ export component AppWindow inherits Window {
                     }
                 }
                 Rectangle { height: 16px; }
-                HorizontalLayout { spacing: 8px; alignment: start;
+                if root.kind != 0: HorizontalLayout { spacing: 8px; alignment: start;
                     Btn { framed: true; icon: "plus"; text: "Als neue Stimme sichern"; clicked => { root.voice-action("new"); } }
                     if root.voice.builtin: Btn { text: "Zurücksetzen"; clicked => { root.voice-action("reset"); } }
                     if !root.voice.builtin: Btn { text: "Stimme löschen"; danger: true; clicked => { root.voice-action("delete"); } } }
@@ -651,7 +674,12 @@ export component AppWindow inherits Window {
                     info: "Wähle in FiveM als Mikrofon „CABLE Output“. Für Karaoke gibst du bei Servern mit pma-voice in der Konsole (F8) „setvoiceintent music“ ein, sofern der Server das erlaubt. Halte wie gewohnt die Sprechtaste.";
                 }
                 Step {
-                    n: 8; title: "Tasten und Verhalten";
+                    n: 8; title: "Stream Deck"; state: root.setup.deck ? "installiert" : ""; ok: root.setup.deck;
+                    info: "Steuere Sounds, Stimmen und Musik über dein Elgato Stream Deck (Stream-Deck-App ab Version 7.1). Ein Klick installiert das Plugin „Soundboard“. Danach ziehst du in der Stream-Deck-App eine Aktion aus der Gruppe „Soundboard“ auf eine Taste und wählst Sound, Stimme oder Song aus. Das Soundboard muss dabei laufen.";
+                    HorizontalLayout { alignment: start; Btn { framed: true; text: root.setup.deck ? "Erneut installieren" : "Plugin installieren"; primary: !root.setup.deck; clicked => { root.action("streamdeck"); } } }
+                }
+                Step {
+                    n: 9; title: "Tasten und Verhalten";
                     info: "Tasten wirken auch, wenn FiveM im Vordergrund ist. Das Spiel sieht sie weiterhin, wähle also Tasten, die dort nicht belegt sind.";
                     Label { text: "Alles stoppen"; } KeyBtn { key: root.setup.key-stop; waiting: root.capture == "stop"; available: root.hotkeys; set => { root.capture-key("stop"); } clear => { root.clear-key("stop"); } }
                     Label { text: "Mikrofon stumm"; } KeyBtn { key: root.setup.key-mute; waiting: root.capture == "mute"; available: root.hotkeys; set => { root.capture-key("mute"); } clear => { root.clear-key("mute"); } }

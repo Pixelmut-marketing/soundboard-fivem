@@ -1,6 +1,6 @@
 //! Steuerung: verbindet Oberfläche, Tasten, Geräte und Mischer. Läuft in einem eigenen Thread,
 //! der bis auf eine kurze Prüfung pro Sekunde schläft.
-use crate::{audio, config::*, hotkeys, links};
+use crate::{audio, config::*, hotkeys, links, remote};
 use engine::{RATE, calib::{CalibError, Calibration}, decode, fx::VoiceParams, mixer::{Cmd, Event, Handle, Meters, Mixer, Recording, mixer}, stream::{HEAD_FRAMES, Status, Streamer}};
 use std::{collections::HashMap, fs, path::PathBuf, sync::{Arc, Mutex, atomic::Ordering::*, mpsc}, time::{Duration, Instant}};
 
@@ -11,7 +11,7 @@ pub enum Level { Mic, Music, Sounds, Monitor, Reverb, ReverbSize }
 #[derive(Clone, Copy, Debug)]
 pub enum Toggle { SelfListen, Echo, Gate, AutoLevel, Duck, Light, CloseToTray }
 #[derive(Clone, Copy, Debug)]
-pub enum Param { Pitch, Formant, LowCut, HighCut, Drive, Presence, Noise, Squelch, Rotor, Compress, Gain, Body, Horn }
+pub enum Param { Pitch, Formant, LowCut, HighCut, Drive, Presence, Noise, Squelch, Rotor, Compress, Gain, Body, Horn, Space, Device }
 
 pub enum Msg {
     Key(Key), Capture(Option<Target>), ClearKey(Target),
@@ -19,6 +19,8 @@ pub enum Msg {
     Import(Vec<PathBuf>), Imported(String, Result<(u32, f32), String>), Rename(u32, String), Page(u32, String), SoundDb(u32, f32), Remove(u32),
     Link(String), LinkDone(String, Result<(u32, String, f32), String>), InstallTools, ToolsDone(Result<(), String>), Status(String),
     PlaySong(u32), RemoveSong(u32), MusicToggle, MusicStop, Seek(f32),
+    /// Stream Deck: Song von vorne, Effekt beenden
+    MusicRestart, PresetOff,
     Level(Level, f32), Toggle(Toggle), Preset(usize), Param(Param, f32), ResetPreset(usize), NewPreset, RenamePreset(usize, String), DeletePreset(usize),
     Device(char, String), Refresh, Calibrate, CalibDone(Result<f32, CalibError>, f32), ClearSync,
     /// Aufnehmen, was die anderen hören (Sekunden), danach nur im eigenen Kopfhörer abspielen
@@ -50,6 +52,8 @@ pub struct Core {
     echo_key: Option<String>,
     /// Zuletzt angezeigter Weg Kopfhörer → Mikrofon (µs)
     shown_route: u32,
+    /// Stand für das Stream Deck
+    board: Arc<remote::Board>,
 }
 
 /// Startet den Kern. `on_view` wird bei jeder Änderung mit dem neuen Stand aufgerufen.
@@ -60,11 +64,13 @@ pub fn start(paths: Paths, with_audio: bool, on_view: impl Fn(View) + Send + 'st
     let cfg = Config::load(&paths);
     let t2 = tx.clone();
     hotkeys::listen(move |k| { let _ = t2.send(Msg::Key(k)); });
+    let board = remote::Board::new();
+    if !cfg!(test) { remote::start(tx.clone(), board.clone()); }
     let (t2, l2) = (tx.clone(), live.clone());
     std::thread::Builder::new().name("core".into()).spawn(move || {
         let mut c = Core { paths, with_audio, cfg, h, mixer: Arc::new(Mutex::new(m)), io: None, streamer: Streamer::start(), heads: HashMap::new(), live: l2, voice: 1, muted: false, capture: None,
             devices: Default::default(), message: String::new(), link: String::new(), linking: 0, jobs: 0, installing: false, calibrating: false, recording: false, last_rec: None, tx: t2, on_view: Box::new(on_view),
-            dirty: true, unsaved: None, retry: Instant::now(), calib_since: Instant::now(), resend: false, echo_key: None, shown_route: 0 };
+            dirty: true, unsaved: None, retry: Instant::now(), calib_since: Instant::now(), resend: false, echo_key: None, shown_route: 0, board };
         c.boot();
         c.run(rx);
     }).expect("Thread");
@@ -173,6 +179,15 @@ impl Core {
     }
 
     fn publish(&self) {
+        let music = self.live.music.lock().unwrap().as_ref().map(|m| (m.song, m.paused));
+        self.board.set(serde_json::json!({
+            "sounds": self.cfg.sounds.iter().map(|s| serde_json::json!({ "id": s.id, "name": s.name })).collect::<Vec<_>>(),
+            "voices": self.cfg.presets.iter().enumerate().map(|(i, p)| serde_json::json!({ "i": i, "name": p.name, "off": p.builtin == Some(0) })).collect::<Vec<_>>(),
+            "voice": self.cfg.preset,
+            "songs": self.cfg.songs.iter().map(|s| serde_json::json!({ "id": s.id, "title": s.title })).collect::<Vec<_>>(),
+            "music": music.map(|(id, paused)| serde_json::json!({ "song": id, "paused": paused })),
+            "muted": self.muted,
+        }).to_string());
         (self.on_view)(View {
             cfg: self.cfg.clone(), devices: self.devices.clone(), running: self.io.as_ref().map(|i| i.running.clone()).unwrap_or_default(), muted: self.muted, capture: self.capture,
             message: self.message.clone(), busy: self.jobs > 0 || self.installing, tools: links::ready(&self.paths), calibrating: self.calibrating, recording: self.recording,
@@ -372,6 +387,15 @@ impl Core {
                 self.changed()
             }
             Msg::MusicToggle => self.music_toggle(),
+            Msg::MusicRestart => {
+                let cur = self.live.music.lock().unwrap().as_ref().map(|m| m.song);
+                match cur { Some(id) => self.play_song(id, 0), None => self.music_toggle() }
+                self.dirty = true;
+            }
+            Msg::PresetOff => {
+                let i = self.cfg.presets.iter().position(|p| p.builtin == Some(0)).unwrap_or(0);
+                self.handle(Msg::Preset(i));
+            }
             Msg::MusicStop => { self.send(Cmd::StopMusic); *self.live.music.lock().unwrap() = None; self.dirty = true }
             Msg::Seek(t) => {
                 let c = self.live.music.lock().unwrap().as_ref().map(|m| (m.song, (m.frames as f32 * t.clamp(0.0, 1.0)) as u64));
@@ -393,7 +417,7 @@ impl Core {
                 let i = self.cfg.preset;
                 let s = &mut self.cfg.presets[i];
                 *match p { Param::Pitch => &mut s.pitch, Param::Formant => &mut s.formant, Param::LowCut => &mut s.low_cut, Param::HighCut => &mut s.high_cut, Param::Drive => &mut s.drive, Param::Presence => &mut s.presence,
-                    Param::Noise => &mut s.noise, Param::Squelch => &mut s.squelch, Param::Rotor => &mut s.rotor, Param::Compress => &mut s.compress, Param::Gain => &mut s.gain_db, Param::Body => &mut s.body, Param::Horn => &mut s.horn } = v;
+                    Param::Noise => &mut s.noise, Param::Squelch => &mut s.squelch, Param::Rotor => &mut s.rotor, Param::Compress => &mut s.compress, Param::Gain => &mut s.gain_db, Param::Body => &mut s.body, Param::Horn => &mut s.horn, Param::Space => &mut s.space, Param::Device => &mut s.device } = v;
                 let p = self.params();
                 self.send(Cmd::Tweak(p)); self.changed()
             }

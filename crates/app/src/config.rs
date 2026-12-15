@@ -17,21 +17,21 @@ pub struct Song { pub id: u32, pub title: String, #[serde(default)] pub source: 
 #[serde(default)]
 pub struct Preset { pub name: String, pub key: Option<Key>, pub pitch: f32, pub formant: f32, pub low_cut: f32, pub high_cut: f32, pub drive: f32,
     pub presence: f32, pub noise: f32, pub squelch: f32, pub rotor: f32, pub compress: f32, pub gain_db: f32,
-    pub body: f32, pub horn: f32,
+    pub body: f32, pub horn: f32, pub space: f32, pub mask: f32, pub device: f32,
     /// Mitgeliefert: lässt sich anpassen und zurücksetzen, aber nicht löschen
     pub builtin: Option<u8> }
 impl Default for Preset { fn default() -> Self { Self::from("", VoiceParams::CLEAN) } }
 impl Preset {
     pub fn from(name: &str, p: VoiceParams) -> Self {
         Self { name: name.into(), key: None, pitch: p.pitch, formant: p.formant, low_cut: p.low_cut, high_cut: p.high_cut, drive: p.drive, presence: p.presence,
-               noise: p.noise, squelch: p.squelch, rotor: p.rotor, compress: p.compress, gain_db: p.gain_db, body: p.body, horn: p.horn, builtin: None }
+               noise: p.noise, squelch: p.squelch, rotor: p.rotor, compress: p.compress, gain_db: p.gain_db, body: p.body, horn: p.horn, space: p.space, mask: p.mask, device: p.device, builtin: None }
     }
     pub fn params(&self) -> VoiceParams {
         let c = |v: f32, a: f32, b: f32| if v.is_finite() { v.clamp(a, b) } else { a.max(0.0) };
         VoiceParams { pitch: c(self.pitch, -12.0, 12.0), formant: c(self.formant, -8.0, 8.0), low_cut: c(self.low_cut, 0.0, 2000.0),
             high_cut: if self.high_cut <= 0.0 { 0.0 } else { c(self.high_cut, 1200.0, 16000.0) }, drive: c(self.drive, 0.0, 1.0), presence: c(self.presence, 0.0, 1.0),
             noise: c(self.noise, 0.0, 1.0), squelch: c(self.squelch, 0.0, 1.0), rotor: c(self.rotor, 0.0, 1.0), compress: c(self.compress, 0.0, 1.0), gain_db: c(self.gain_db, -12.0, 12.0),
-            body: c(self.body, 0.0, 1.0), horn: c(self.horn, 0.0, 1.0) }
+            body: c(self.body, 0.0, 1.0), horn: c(self.horn, 0.0, 1.0), space: c(self.space, 0.0, 1.0), mask: c(self.mask, 0.0, 1.0), device: c(self.device, 0.0, 1.0) }
     }
     pub fn builtins() -> Vec<Self> {
         [("Klar", VoiceParams::CLEAN), ("Krimi", VoiceParams::CRIME), ("Heller", VoiceParams::BRIGHT), ("Dunkler", VoiceParams::DARK),
@@ -62,7 +62,8 @@ pub struct Config {
 }
 /// 2: Stimmen neu abgestimmt, Links ohne Übersteuern eingelesen
 /// 3: Takt-Ausgleich läuft automatisch, eine Messung ist nur noch Feinkorrektur
-pub const VERSION: u32 = 3;
+/// 4: Megafon wieder wie in 0.1.1, dazu Hall im Freien; Klar ist „Ohne Effekt“ und hat keine eigenen Einstellungen mehr
+pub const VERSION: u32 = 4;
 impl Default for Config {
     fn default() -> Self {
         let s = Settings::default();
@@ -90,6 +91,12 @@ impl Config {
         }
         // Frühere Messungen enthielten den ganzen Weg; jetzt misst die App den selbst, die alte Zahl passt nicht mehr
         if self.version < 3 { self.sync = None }
+        if self.version < 4 {
+            let fresh = Preset::builtins();
+            for x in self.presets.iter_mut().filter(|x| matches!(x.builtin, Some(0) | Some(1) | Some(4))) {
+                if let Some(n) = x.builtin.and_then(|b| fresh.get(b as usize)) { *x = Preset { key: x.key, ..n.clone() } }
+            }
+        }
         self.version = VERSION;
     }
     pub fn new_id(&mut self) -> u32 { let i = self.next_id; self.next_id += 1; i }
@@ -166,6 +173,21 @@ mod tests {
         assert_eq!(Config::load(&p).presets[1].pitch, 1.0);
     }
     #[test]
+    fn megafon_wieder_wie_frueher() {
+        let root = std::env::temp_dir().join("sb-config-upgrade-4");
+        let _ = fs::remove_dir_all(&root);
+        for d in ["sounds", "songs"] { fs::create_dir_all(root.join(d)).unwrap(); }
+        let p = Paths { root };
+        // Stand von 0.1.3: Megafon mit Trichter und Taste, Klar verstellt, Krimi angepasst
+        fs::write(p.config(), r#"{"version":3,"presets":[{"name":"Klar","builtin":0,"pitch":2.0,"key":{"vk":116}},{"name":"Krimi","builtin":1,"pitch":-5.0,"key":{"vk":118}},
+            {"name":"Megafon","builtin":4,"horn":1.0,"low_cut":600.0,"key":{"vk":117}}]}"#).unwrap();
+        let c = Config::load(&p);
+        assert_eq!((c.presets[0].params(), c.presets[0].key.map(|k| k.vk)), (VoiceParams::CLEAN, Some(116)));
+        assert_eq!((c.presets[1].params(), c.presets[1].key.map(|k| k.vk)), (VoiceParams::CRIME, Some(118)), "Krimi ganz neu, Taste bleibt");
+        assert_eq!((c.presets[2].params(), c.presets[2].key.map(|k| k.vk)), (VoiceParams::MEGAPHONE, Some(117)));
+        assert_eq!(VoiceParams::MEGAPHONE.horn, 0.0);
+    }
+    #[test]
     fn stand_0_1_2_behaelt_titel_und_stimmen() {
         let root = std::env::temp_dir().join("sb-config-upgrade-3");
         let _ = fs::remove_dir_all(&root);
@@ -176,6 +198,7 @@ mod tests {
             "songs":[{"id":3,"title":"Neu","seconds":3.0}],"next_id":4}"#).unwrap();
         let c = Config::load(&p);
         assert_eq!((c.version, c.sync, c.echo), (VERSION, None, true));
+        assert_eq!(c.presets[0].params(), VoiceParams::CLEAN);
         assert_eq!(c.songs.len(), 1);
         assert!(p.song(3).exists());
         assert_eq!(c.presets[1].pitch, 2.0);

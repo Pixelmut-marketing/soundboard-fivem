@@ -33,6 +33,12 @@ jobs:
             "{0}: privat {1:N1} MB, Arbeitssatz {2:N1} MB, CPU {3:N0} ms in 20 s" -f $mode, ($p.PrivateMemorySize64/1MB), ($p.WorkingSet64/1MB), ($p.TotalProcessorTime.TotalMilliseconds - $c)
             Stop-Process $p; Start-Sleep 1
           }
+      - name: Stream-Deck-Plugin
+        shell: pwsh
+        run: |
+          tar -a -c -f target\release\Soundboard.zip -C streamdeck de.pixelmut.soundboard.sdPlugin
+          Move-Item -Force target\release\Soundboard.zip target\release\Soundboard.streamDeckPlugin
+          tar -t -f target\release\Soundboard.streamDeckPlugin
       - name: Installer
         shell: pwsh
         run: |

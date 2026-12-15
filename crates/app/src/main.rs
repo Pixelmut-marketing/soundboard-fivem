@@ -4,6 +4,7 @@ mod config;
 mod core;
 mod hotkeys;
 mod links;
+mod remote;
 
 use crate::core::{Level, Live, Msg, Param, Target, Toggle, View};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
@@ -36,6 +37,27 @@ fn open_url(u: &str) {
     #[cfg(not(windows))]
     let _ = Command::new("open").arg(u).spawn();
 }
+/// Datei mit dem zuständigen Programm öffnen (Pfade mit Leerzeichen sicher, ohne Umweg über die Kommandozeile)
+fn open_file(p: &std::path::Path) {
+    #[cfg(windows)]
+    unsafe {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+        let w: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+        let verb: Vec<u16> = "open".encode_utf16().chain([0]).collect();
+        ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), w.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+    }
+    #[cfg(not(windows))]
+    let _ = Command::new("open").arg(p).spawn();
+}
+/// Stream-Deck-Plugin, liegt neben dem Programm; ein Doppelklick darauf installiert es in die Stream-Deck-App
+fn deck_file() -> Option<PathBuf> {
+    let p = std::env::current_exe().ok()?.parent()?.join("Soundboard.streamDeckPlugin");
+    p.is_file().then_some(p)
+}
+fn deck_installed() -> bool {
+    std::env::var_os("APPDATA").is_some_and(|a| PathBuf::from(a).join("Elgato/StreamDeck/Plugins/de.pixelmut.soundboard.sdPlugin").is_dir())
+}
 /// Kurzbeschreibung der Stimmen in der Reihenfolge von `Preset::builtins`
 fn note(builtin: Option<u8>) -> &'static str {
     match builtin {
@@ -43,7 +65,7 @@ fn note(builtin: Option<u8>) -> &'static str {
         Some(1) => "Unkenntlich tief, wie ein anonymer Zeuge",
         Some(2) => "Höher und heller",
         Some(3) => "Tiefer und voller, mit mehr Brust",
-        Some(4) => "Durchsage über einen Trichter",
+        Some(4) => "Durchsage auf offener Straße, mit Hall",
         Some(5) => "Funk mit Rauschen und Klick",
         Some(6) => "Funk aus dem Hubschrauber",
         _ => "Eigene Einstellung",
@@ -80,19 +102,22 @@ fn apply(a: &mut App) {
         .map(|x| SoundItem { id: x.id as i32, name: s(&x.name), key: key(&x.key), time: s(time(x.seconds)), progress: 0.0, playing: false }).collect();
     ui.sounds.set_vec(items);
     w.set_sound_total(c.sounds.len() as i32);
-    w.set_presets(ModelRc::new(VecModel::from(c.presets.iter().enumerate().map(|(i, p)| PresetItem { name: s(&p.name), note: s(note(p.builtin)), key: key(&p.key), active: i == c.preset }).collect::<Vec<_>>())));
+    // Klar ist kein Effekt, sondern der Grundzustand: eigener Knopf „Effekt beenden“, die Kacheln sind nur Effekte
+    let item = |(i, p): (usize, &config::Preset)| PresetItem { index: i as i32, name: s(&p.name), note: s(note(p.builtin)), key: key(&p.key), active: i == c.preset };
+    w.set_presets(ModelRc::new(VecModel::from(c.presets.iter().enumerate().filter(|(_, p)| p.builtin != Some(0)).map(item).collect::<Vec<_>>())));
+    if let Some(k) = c.presets.iter().enumerate().find(|(_, p)| p.builtin == Some(0)) { w.set_clean(item(k)) }
     let playing = v.music.map(|m| m.0);
     w.set_songs(ModelRc::new(VecModel::from(c.songs.iter().map(|x| SongItem { id: x.id as i32, title: s(&x.title), time: s(clock(x.seconds)), playing: playing == Some(x.id) }).collect::<Vec<_>>())));
     if let Some(x) = c.sounds.iter().find(|x| x.id == a.sel) { w.set_edit(Edit { id: x.id as i32, name: s(&x.name), page: s(&x.page), key: key(&x.key), db: x.db }) }
     let p = &c.presets[c.preset];
     w.set_voice(Voice { index: c.preset as i32, kind: p.builtin.map(|b| b as i32).unwrap_or(-1), name: s(&p.name), note: s(note(p.builtin)), key: key(&p.key), builtin: p.builtin.is_some(),
         pitch: p.pitch, formant: p.formant, low: p.low_cut, high: if p.high_cut <= 0.0 { 12_000.0 } else { p.high_cut },
-        drive: p.drive, presence: p.presence, noise: p.noise, squelch: p.squelch, rotor: p.rotor, compress: p.compress, gain: p.gain_db, body: p.body, horn: p.horn });
+        drive: p.drive, presence: p.presence, noise: p.noise, squelch: p.squelch, rotor: p.rotor, compress: p.compress, gain: p.gain_db, body: p.body, horn: p.horn, space: p.space, device: p.device });
     w.set_mix(Mix { mic: c.mic_db, music: c.music_db, sounds: c.sounds_db, monitor: c.monitor_db, reverb: c.reverb, size: c.reverb_size, self_listen: c.self_listen, echo: c.echo, gate: c.gate, auto: c.auto_level, duck: c.duck, light: c.light, tray: c.close_to_tray });
     let r = &v.running;
     w.set_setup(Setup { cable: s(r.cable.as_deref().unwrap_or("")), mic: s(r.mic.as_deref().unwrap_or("")), head: s(r.headphones.as_deref().unwrap_or("")), problem: s(r.problem.as_deref().unwrap_or("")),
         sync: s(sync_state(r, c, v.route_ms)), sync_ok: r.mic.is_some() && r.headphones.is_some(), measured: c.sync.is_some(), tools: v.tools, recording: v.recording, calibrating: v.calibrating, has_rec: v.has_recording,
-        key_stop: key(&c.key_stop), key_mute: key(&c.key_mute), key_music: key(&c.key_music) });
+        key_stop: key(&c.key_stop), key_mute: key(&c.key_mute), key_music: key(&c.key_music), deck: deck_installed() });
     let list = |d: &[audio::Dev], run: &Option<String>| ModelRc::new(VecModel::from(d.iter().map(|x| DevItem { id: s(&x.id), name: s(&x.name), active: run.as_deref() == Some(x.name.as_str()) }).collect::<Vec<_>>()));
     w.set_mics(list(&v.devices.inputs, &r.mic));
     w.set_heads(list(&v.devices.outputs, &r.headphones));
@@ -176,7 +201,7 @@ fn create() -> Result<(), slint::PlatformError> {
     w.on_select_page(|p| { with(|a| { a.page = p.to_string(); apply(a) }); });
     w.on_preset(|i| send(Msg::Preset(i as usize)));
     w.on_param(|n, v| {
-        let p = match n.as_str() { "pitch" => Param::Pitch, "formant" => Param::Formant, "low" => Param::LowCut, "high" => Param::HighCut, "drive" => Param::Drive, "presence" => Param::Presence, "noise" => Param::Noise, "squelch" => Param::Squelch, "rotor" => Param::Rotor, "compress" => Param::Compress, "body" => Param::Body, "horn" => Param::Horn, _ => Param::Gain };
+        let p = match n.as_str() { "pitch" => Param::Pitch, "formant" => Param::Formant, "low" => Param::LowCut, "high" => Param::HighCut, "drive" => Param::Drive, "presence" => Param::Presence, "noise" => Param::Noise, "squelch" => Param::Squelch, "rotor" => Param::Rotor, "compress" => Param::Compress, "body" => Param::Body, "horn" => Param::Horn, "space" => Param::Space, "device" => Param::Device, _ => Param::Gain };
         // Regler ganz rechts bedeutet: Höhen nicht abschneiden
         send(Msg::Param(p, if matches!(p, Param::HighCut) && v >= 12_000.0 { 0.0 } else { v }))
     });
@@ -203,6 +228,10 @@ fn create() -> Result<(), slint::PlatformError> {
         "record" => send(Msg::Record(8.0)),
         "probe" => send(Msg::Record(5.0)),
         "tools" => send(Msg::InstallTools),
+        "streamdeck" => match deck_file() {
+            Some(p) => open_file(&p),
+            None => send(Msg::Status("Die Plugin-Datei fehlt. Bitte das Soundboard neu installieren.".into())),
+        },
         "save-rec" => if let Some(p) = rfd::FileDialog::new().set_file_name("testaufnahme.wav").add_filter("WAV", &["wav"]).save_file() { send(Msg::SaveRecording(p)) },
         _ => {}
     });

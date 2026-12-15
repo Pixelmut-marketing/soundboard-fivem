@@ -34,17 +34,17 @@ fn write_wav(p: &PathBuf, rate: u32, ch: u16, data: &[f32]) {
 /// Grundfrequenz per Autokorrelation
 fn f0(x: &[f32]) -> f32 {
     let n = 4096;
-    let seg = &x[..n + 1100];
-    let mut r = vec![0f32; 1100];
-    for lag in 59..1100 {
+    let seg = &x[..n + 1400];
+    let mut r = vec![0f32; 1400];
+    for lag in 59..1400 {
         let (mut c, mut a, mut b) = (0f32, 0f32, 0f32);
         for i in 0..n { c += seg[i] * seg[i + lag]; a += seg[i] * seg[i]; b += seg[i + lag] * seg[i + lag]; }
         r[lag] = c / (a * b).sqrt().max(1e-9);
     }
     // ab dem ersten Nulldurchgang der erste Gipfel nahe am Maximum, sonst Oktavfehler
-    let z = (60..1099).find(|&l| r[l] < 0.3).unwrap_or(60);
+    let z = (60..1399).find(|&l| r[l] < 0.3).unwrap_or(60);
     let mx = r[z..].iter().fold(0f32, |m, v| m.max(*v));
-    let lag = (z..1099).find(|&l| r[l] >= 0.97 * mx && r[l] >= r[l - 1] && r[l] >= r[l + 1]).unwrap_or(1);
+    let lag = (z..1399).find(|&l| r[l] >= 0.97 * mx && r[l] >= r[l - 1] && r[l] >= r[l + 1]).unwrap_or(1);
     FS / lag as f32
 }
 /// Größter Sprung der zweiten Differenz, ein Maß für Knackser
@@ -96,6 +96,72 @@ fn tonhoehe_stimmt() {
             assert!(lvl.abs() < 6.0, "Pegel {lvl}");
         }
     }
+}
+
+#[test]
+fn krimi_laesst_die_echte_stimme_nie_durch() {
+    // Geprüft wird das Verstellen selbst; Telefon und Verzerrer kämen ohnehin erst danach
+    let full = VoiceParams::CRIME;
+    let p = VoiceParams { pitch: full.pitch, formant: full.formant, mask: full.mask, ..VoiceParams::CLEAN };
+    let lat = p.latency();
+    let run_with = |p: VoiceParams, x: &[f32]| -> Vec<f32> {
+        let mut c = VoiceChain::new();
+        c.restart(p);
+        let mut y: Vec<f32> = x.iter().chain(std::iter::repeat(&0.0).take(lat)).map(|v| c.run(*v, true)).collect();
+        y.drain(..lat);
+        y
+    };
+    let run = |x: &[f32]| run_with(p, x);
+    let same = |x: &[f32], y: &[f32]| {
+        let (mut c, mut a, mut b) = (0f32, 0f32, 0f32);
+        for (p, q) in x.iter().zip(y) { c += p * q; a += p * p; b += q * q; }
+        c / (a * b).sqrt().max(1e-9)
+    };
+    // Tiefe Männerstimme am Satzende: 64 Hz lag früher unter der Erkennung und kam unverändert durch
+    let x = vowel(64.0, 2.0);
+    let y = run(&x);
+    let got = f0(&y[48_000..]);
+    let want = 64.0 * (p.pitch / 12.0).exp2();
+    println!("krimi tiefe Stimme: {got:.1} Hz (soll {want:.1})");
+    assert!((got / want - 1.0).abs() < 0.04, "tiefe Stimme: {got} statt {want}");
+    // Flüstern und Hauchlaute: ohne Tonhöhe, trotzdem verstellt statt durchgereicht
+    let mut seed = 77u32;
+    let mut f = [biquad::Biquad::default(); 2];
+    f[0].set_peak(FS, 900.0, 3.0, 18.0); f[1].set_peak(FS, 2400.0, 4.0, 14.0);
+    let x: Vec<f32> = (0..96_000).map(|_| { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+        let n = seed as i32 as f32 / 2.147e9 * 0.05; let a = f[0].run(n); f[1].run(a) }).collect();
+    let y = run(&x);
+    let (s, e) = (24_000, 90_000);
+    let r = same(&x[s..e], &y[s..e]);
+    let lvl = lin_to_db(rms(&y[s..e]) / rms(&x[s..e]));
+    println!("krimi Flüstern: Übereinstimmung mit dem Original {r:.2}, Pegel {lvl:+.1} dB");
+    assert!(r.abs() < 0.2, "Flüstern kommt unverändert durch: {r}");
+    assert!(lvl > -9.0, "Flüstern verschluckt: {lvl}");
+    // auch mit Telefon und Verzerrer bleibt Flüstern hörbar und verstellt
+    let y = run_with(full, &x);
+    let (r, lvl) = (same(&x[s..e], &y[s..e]), lin_to_db(rms(&y[s..e]) / rms(&x[s..e])));
+    println!("krimi ganz, Flüstern: Übereinstimmung {r:.2}, Pegel {lvl:+.1} dB");
+    assert!(r.abs() < 0.2 && lvl > -9.0, "Flüstern mit ganzer Kette: {r} {lvl}");
+    // Wortanfänge: kurze Silben mit Pausen, keine einzige darf mit der echten Tonhöhe beginnen
+    let mut x = vec![0f32; 0];
+    for _ in 0..12 { x.extend(vowel(220.0, 0.18)); x.extend(vec![0.0; 9_600]); }
+    let y = run(&x);
+    let mut worst = -99f32;
+    for k in 0..12 {
+        let s = k * (8_640 + 9_600);
+        let seg = &y[s..s + 2_400];
+        // Anteil der echten Tonhöhe (220 Hz) gegen die verschobene in den ersten 50 ms. Nur Teiltöne, die
+        // nicht zusammenfallen: bei einer Quinte tiefer wäre der dritte verschobene der zweite echte.
+        let m = (p.pitch / 12.0).exp2();
+        let real = |x: &[f32]| tone(x, 220.0) + tone(x, 660.0);
+        let moved = |x: &[f32]| tone(x, 220.0 * m) + tone(x, 440.0 * m);
+        let (real, moved, st) = (real(seg), moved(seg), &y[s + 4_800..s + 7_200]);
+        let steady = lin_to_db((tone(st, 220.0) + tone(st, 660.0)) / (tone(st, 220.0 * m) + tone(st, 440.0 * m)));
+        println!("  Silbe {k}: {:+.1} dB, später {steady:+.1} dB", lin_to_db(real / moved.max(1e-9)));
+        worst = worst.max(lin_to_db(real / moved.max(1e-9)));
+    }
+    println!("krimi Wortanfänge: echte Tonhöhe höchstens {worst:+.1} dB gegen die verstellte");
+    assert!(worst < -6.0, "Wortanfang mit echter Stimme: {worst} dB");
 }
 
 #[test]
@@ -390,6 +456,28 @@ fn mithoeren_ist_ein_spiegel() {
     assert!(diff < 0.01 && rms(&out[tail]) > 0.02);
 }
 
+/// Megafon mit Hall im Freien: die Stimme kommt sofort, der Hall erst danach, und er verklingt wieder.
+#[test]
+fn megafon_hallt_ohne_wartezeit() {
+    let burst = vowel(140.0, 0.3);
+    let mut x = burst.clone();
+    x.resize(48_000 * 3, 0.0);
+    let run = |p: VoiceParams| { let mut c = VoiceChain::new(); c.restart(p); x.iter().map(|v| c.run(*v * 0.3, true)).collect::<Vec<f32>>() };
+    let wet = run(VoiceParams::MEGAPHONE);
+    let dry = run(VoiceParams { space: 0.0, ..VoiceParams::MEGAPHONE });
+    // die ersten 30 ms gleich: der Hall hält nichts zurück
+    let early = (0..1440).map(|i| (wet[i] - dry[i]).abs()).fold(0f32, f32::max);
+    let n = burst.len();
+    let e = |v: &[f32]| v.iter().map(|s| s * s).sum::<f32>();
+    let voice = e(&dry[..n]) / n as f32;
+    let tail = e(&wet[n + 2400..n + 24_000]) / 21_600.0;
+    let late = e(&wet[n + 96_000..]) / (wet.len() - n - 96_000) as f32;
+    println!("Megafon: Abweichung am Anfang {early:.6}, Nachhall {:.1} dB, nach 2 s {:.1} dB unter der Stimme", 10.0 * (voice / tail).log10(), 10.0 * (voice / late.max(1e-20)).log10());
+    assert!(early < 1e-6);
+    assert!((6.0..24.0).contains(&(10.0 * (voice / tail).log10())), "Hall zu leise oder zu laut");
+    assert!(10.0 * (voice / late.max(1e-20)).log10() > 50.0, "Hall klingt nicht aus");
+}
+
 #[test]
 fn mischer_wechsel_ohne_knacken_und_grenze() {
     let (mut m, mut h) = mixer();
@@ -410,7 +498,7 @@ fn mischer_wechsel_ohne_knacken_und_grenze() {
 #[test]
 fn rechenlast() {
     let x = vowel(130.0, 20.0);
-    for (n, p) in [("klar", VoiceParams::CLEAN), ("krimi", VoiceParams::CRIME), ("funk", VoiceParams::RADIO), ("heli", VoiceParams::HELI)] {
+    for (n, p) in [("klar", VoiceParams::CLEAN), ("krimi", VoiceParams::CRIME), ("megafon", VoiceParams::MEGAPHONE), ("funk", VoiceParams::RADIO), ("heli", VoiceParams::HELI)] {
         let (mut m, mut h) = mixer();
         let _ = h.cmd.push(Cmd::Settings(Settings { reverb: 0.3, ..Default::default() }));
         let _ = h.cmd.push(Cmd::Preset(p));
@@ -644,4 +732,54 @@ fn echo_bei_wechselndem_umweg() {
     let after = db(energy(&e2[switch + 48_000..switch + 3 * 48_000]), energy(&out[switch + 48_000..switch + 3 * 48_000]));
     println!("Umweg wechselt: vorher {before:.1} dB, danach {after:.1} dB (Verschiebung {})", ec.known_delay());
     assert!(before > 12.0 && after > 12.0);
+}
+
+#[test]
+fn fluestern_kommt_durch_den_filter_tippen_nicht() {
+    use engine::denoise::Denoiser;
+    let mut seed = 31u32;
+    let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed as i32 as f32 / 2.147e9 };
+    // Flüstern: Rauschen mit Formanten, in Silben gesprochen, dazu leises Raumrauschen
+    let mut f = [biquad::Biquad::default(); 3];
+    f[0].set_peak(FS, 700.0, 2.5, 20.0); f[1].set_peak(FS, 1800.0, 3.0, 18.0); f[2].set_peak(FS, 3000.0, 3.0, 12.0);
+    let mut hp = biquad::Biquad::highpass(FS, 400.0);
+    let len = 6 * 48_000;
+    let mut x = Vec::with_capacity(len);
+    let mut on = Vec::with_capacity(len);
+    // wechselnde Laute wie in echter Sprache: a, i, u, e, o, sch
+    let vowels = [(800.0, 1250.0, 2600.0), (300.0, 2300.0, 3000.0), (330.0, 850.0, 2300.0), (500.0, 1900.0, 2600.0), (550.0, 900.0, 2500.0), (1800.0, 2900.0, 4200.0)];
+    for i in 0..len {
+        if i % 13_200 == 0 {
+            let (a, b, c) = vowels[(i / 13_200) % vowels.len()];
+            f[0].set_peak(FS, a, 2.5, 20.0); f[1].set_peak(FS, b, 3.0, 18.0); f[2].set_peak(FS, c, 3.0, 12.0);
+        }
+        let ph = (i % 13_200) as f32 / 13_200.0; // Silbe 200 ms, Pause 75 ms
+        let env = if ph < 0.73 { (std::f32::consts::PI * ph / 0.73).sin().powf(0.4) } else { 0.0 };
+        let n = f.iter_mut().fold(rnd(), |y, b| b.run(y));
+        x.push(hp.run(n) * env * 0.004 + rnd() * 0.0012);
+        on.push(env > 0.5);
+    }
+    let mut d = Denoiser::new();
+    let lat = engine::denoise::LATENCY;
+    let (mut talk, mut open) = (0, 0);
+    for (i, v) in x.iter().enumerate() {
+        d.run(*v);
+        if i > 48_000 && i >= lat && on[i - lat] && i % 240 == 0 { talk += 1; if d.is_open() { open += 1 } }
+    }
+    let share = open as f32 / talk as f32;
+    println!("Flüstern: Tor offen bei {:.0} %", share * 100.0);
+    assert!(share > 0.8, "Flüstern wird verschluckt: {share}");
+    // Tippen: kurze, harte Klicks
+    let mut x = vec![0f32; len];
+    let mut t = 0;
+    while t < len - 2000 {
+        let a = 0.15 + 0.25 * rnd().abs();
+        for i in 0..1200 { let e = if i < 48 { i as f32 / 48.0 } else { (-(i as f32 - 48.0) / 240.0).exp() }; x[t + i] += rnd() * a * e; }
+        t += (FS * (0.07 + 0.2 * rnd().abs())) as usize;
+    }
+    let mut d = Denoiser::new();
+    let mut open = 0;
+    for (i, v) in x.iter().enumerate() { d.run(*v); if i % 480 == 0 && d.is_open() { open += 1 } }
+    println!("Tippen: Tor offen bei {open} von {} Blöcken", len / 480);
+    assert!(open * 50 < len / 480, "Tippen öffnet das Tor: {open}");
 }

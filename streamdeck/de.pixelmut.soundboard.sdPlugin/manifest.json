@@ -1,0 +1,76 @@
+{
+	"Name": "Soundboard",
+	"Description": "Steuert dein Soundboard: Sounds abspielen, Stimmen wählen, Musik starten, stoppen und wechseln.",
+	"Author": "Pixelmut",
+	"UUID": "de.pixelmut.soundboard",
+	"Version": "1.0.0.0",
+	"SDKVersion": 2,
+	"CodePath": "bin/plugin.js",
+	"Nodejs": { "Version": "24" },
+	"Software": { "MinimumVersion": "7.1" },
+	"OS": [{ "Platform": "windows", "MinimumVersion": "10" }],
+	"Icon": "imgs/plugin",
+	"Category": "Soundboard",
+	"CategoryIcon": "imgs/category",
+	"PropertyInspectorPath": "ui/einstellungen.html",
+	"Actions": [
+		{
+			"Name": "Sound",
+			"UUID": "de.pixelmut.soundboard.sound",
+			"Icon": "imgs/a-sound",
+			"Tooltip": "Spielt einen Sound aus deinem Soundboard ab",
+			"Controllers": ["Keypad"],
+			"SupportedInMultiActions": true,
+			"States": [{ "Image": "imgs/k-sound", "TitleAlignment": "bottom" }]
+		},
+		{
+			"Name": "Stimme",
+			"UUID": "de.pixelmut.soundboard.voice",
+			"Icon": "imgs/a-voice",
+			"Tooltip": "Schaltet einen Stimmeffekt ein; die Taste leuchtet, solange er aktiv ist",
+			"Controllers": ["Keypad"],
+			"SupportedInMultiActions": true,
+			"DisableAutomaticStates": true,
+			"States": [{ "Image": "imgs/k-voice", "TitleAlignment": "bottom" }, { "Image": "imgs/k-voice-on", "TitleAlignment": "bottom" }]
+		},
+		{
+			"Name": "Effekt beenden",
+			"UUID": "de.pixelmut.soundboard.voice-off",
+			"Icon": "imgs/a-voice-off",
+			"Tooltip": "Beendet jeden Stimmeffekt: deine echte Stimme",
+			"Controllers": ["Keypad"],
+			"SupportedInMultiActions": true,
+			"DisableAutomaticStates": true,
+			"States": [{ "Image": "imgs/k-voice-off", "TitleAlignment": "bottom", "Title": "Ohne Effekt" }, { "Image": "imgs/k-voice-off-on", "TitleAlignment": "bottom", "Title": "Ohne Effekt" }]
+		},
+		{
+			"Name": "Musik",
+			"UUID": "de.pixelmut.soundboard.music",
+			"Icon": "imgs/a-music",
+			"Tooltip": "Musik starten oder pausieren, stoppen oder von vorne beginnen",
+			"Controllers": ["Keypad"],
+			"SupportedInMultiActions": true,
+			"DisableAutomaticStates": true,
+			"States": [{ "Image": "imgs/k-play", "TitleAlignment": "bottom" }, { "Image": "imgs/k-pause", "TitleAlignment": "bottom" }]
+		},
+		{
+			"Name": "Song",
+			"UUID": "de.pixelmut.soundboard.song",
+			"Icon": "imgs/a-song",
+			"Tooltip": "Spielt einen bestimmten Song; nochmal drücken pausiert ihn",
+			"Controllers": ["Keypad"],
+			"SupportedInMultiActions": true,
+			"DisableAutomaticStates": true,
+			"States": [{ "Image": "imgs/k-song", "TitleAlignment": "bottom" }, { "Image": "imgs/k-song-on", "TitleAlignment": "bottom" }]
+		},
+		{
+			"Name": "Alles stoppen",
+			"UUID": "de.pixelmut.soundboard.stop",
+			"Icon": "imgs/a-stop",
+			"Tooltip": "Stoppt alle Sounds und die Musik",
+			"Controllers": ["Keypad"],
+			"SupportedInMultiActions": true,
+			"States": [{ "Image": "imgs/k-stop", "TitleAlignment": "bottom", "Title": "Stopp" }]
+		}
+	]
+}

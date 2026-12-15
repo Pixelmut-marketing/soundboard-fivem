@@ -1,5 +1,5 @@
-//! Stimmkette: Tonhöhe, Fülle, Funk-Klang, Trichter, Verzerrung, Rauschen, Rotor.
-use crate::{FS, biquad::Biquad, db_to_lin, dynamics::Compressor, pitch::{self, Shifter}};
+//! Stimmkette: Tonhöhe, Fülle, Funk-Klang, Trichter, Verzerrung, Rauschen, Rotor, Hall im Freien.
+use crate::{FS, biquad::Biquad, db_to_lin, dynamics::Compressor, pitch::{self, Shifter}, reverb::Reverb};
 use std::f32::consts::TAU;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -27,16 +27,26 @@ pub struct VoiceParams {
     pub body: f32,
     /// 0..1, Trichter: metallische Resonanzen und kurzer Nachklang im Horn
     pub horn: f32,
+    /// 0..1, Hall im Freien: Rückwürfe von Häuserwänden und Nachklang über die Straße.
+    /// Nur Nachklang, die Stimme selbst kommt unverzögert.
+    pub space: f32,
+    /// 0 oder 1, lückenlos verstellen: auch wo keine Tonhöhe erkannt wird, kommt nie die echte Stimme durch
+    pub mask: f32,
+    /// 0..1, Stimmverzerrer wie aus Entführer-Telefonaten im Film: grobe Digitalabtastung, Schnarren, Blech
+    pub device: f32,
 }
 
 impl VoiceParams {
-    pub const CLEAN: Self = Self { pitch: 0.0, formant: 0.0, low_cut: 0.0, high_cut: 0.0, drive: 0.0, presence: 0.0, noise: 0.0, squelch: 0.0, rotor: 0.0, compress: 0.0, gain_db: 0.0, body: 0.0, horn: 0.0 };
-    /// Verfremdete Zeugenstimme wie im Fernsehen: deutlich tiefer, aber sauber
-    pub const CRIME: Self = Self { pitch: -6.0, formant: -3.0, high_cut: 7500.0, compress: 0.35, body: 0.25, gain_db: 1.0, ..Self::CLEAN };
+    pub const CLEAN: Self = Self { pitch: 0.0, formant: 0.0, low_cut: 0.0, high_cut: 0.0, drive: 0.0, presence: 0.0, noise: 0.0, squelch: 0.0, rotor: 0.0, compress: 0.0, gain_db: 0.0, body: 0.0, horn: 0.0, space: 0.0, mask: 0.0, device: 0.0 };
+    /// Erpresser am Telefon wie im Film: tief, rau, durch einen Stimmverzerrer und die Telefonleitung.
+    /// Lückenlos verstellt, auch beim Flüstern kommt nie die echte Stimme durch.
+    pub const CRIME: Self = Self { pitch: -7.0, formant: -4.0, low_cut: 260.0, high_cut: 3600.0, drive: 0.3, presence: 0.35, compress: 0.7, body: 0.35,
+        gain_db: 1.0, mask: 1.0, device: 0.7, ..Self::CLEAN };
     pub const BRIGHT: Self = Self { pitch: 4.0, formant: 2.0, ..Self::CLEAN };
     /// Dieselbe Person, nur tiefer und voller: Klangfarbe kaum verschoben, dafür Brustton
     pub const DARK: Self = Self { pitch: -3.0, formant: -1.0, body: 0.6, compress: 0.25, ..Self::CLEAN };
-    pub const MEGAPHONE: Self = Self { low_cut: 600.0, high_cut: 5500.0, drive: 0.6, presence: 0.45, horn: 1.0, compress: 0.7, gain_db: -1.5, ..Self::CLEAN };
+    /// Klang wie in 0.1.1, dazu der Hall einer Straße
+    pub const MEGAPHONE: Self = Self { low_cut: 480.0, high_cut: 3800.0, drive: 0.55, presence: 0.9, compress: 0.7, gain_db: -1.0, space: 0.6, ..Self::CLEAN };
     pub const RADIO: Self = Self { low_cut: 350.0, high_cut: 3000.0, drive: 0.35, presence: 0.45, noise: 0.22, squelch: 0.8, compress: 0.8, ..Self::CLEAN };
     pub const HELI: Self = Self { low_cut: 300.0, high_cut: 3200.0, drive: 0.4, presence: 0.5, noise: 0.12, squelch: 0.5, rotor: 0.6, compress: 0.85, ..Self::CLEAN };
     fn shifts(&self) -> bool { self.pitch.abs() > 0.01 || self.formant.abs() > 0.01 }
@@ -54,48 +64,117 @@ impl Rng {
 }
 
 const COMB: usize = 64;
+/// Pegel des Rotors bei 100 %
+const ROTOR_LEVEL: f32 = 1.8;
 
-/// Hubschrauber: Blattschlag, Rauschfahne, Heckrotor, Turbine.
+/// Hubschrauber, nach einer echten Aufnahme vermessen und nachgebaut: Die Blätter schlagen 10,7-mal pro
+/// Sekunde. Jeder Schlag ist ein kurzer, weicher Luftstoß (etwa 30 ms), zwischen den Schlägen fällt das
+/// Geräusch um rund 16 dB ab: das typische Zerhacken. Die Abstände schwanken zufällig um etwa 5 %, jeder
+/// Schlag ist ein paar dB anders laut. Der Bass dröhnt breiter nach und brummt mit den Tönen von Getriebe
+/// und Antrieb, darüber zischt die Turbine fast gleichmäßig.
 struct Rotor {
-    ph: f32, wob: f32, slap: f32, thump: f32, thump_ph: f32, tail: f32, turb: f32,
-    slap_bp: [Biquad; 2], wash_bp: [Biquad; 2], tail_bp: Biquad,
+    /// Zeit seit dem letzten Schlag und Länge des laufenden Abstands (Samples)
+    t: f32, gap: f32, amp: f32, drift: f32,
+    low: [Biquad; 3], body: [Biquad; 3], slap: [Biquad; 2], hiss: [Biquad; 2],
+    tones: [f32; 6],
 }
+/// Töne von Getriebe und Antrieb (Hz) und ihr Pegel
+const ROTOR_TONES: [(f32, f32); 6] = [(45.4, 0.016), (76.2, 0.014), (96.7, 0.010), (109.9, 0.012), (128.2, 0.012), (139.2, 0.011)];
+const BLADE_HZ: f32 = 10.75;
 impl Rotor {
     fn new() -> Self {
-        Self { ph: 0.0, wob: 0.0, slap: 0.0, thump: 0.0, thump_ph: 0.0, tail: 0.0, turb: 0.0,
-               slap_bp: [Biquad::highpass(FS, 350.0), Biquad::lowpass(FS, 2600.0)], wash_bp: [Biquad::highpass(FS, 180.0), Biquad::lowpass(FS, 1300.0)],
-               tail_bp: Biquad::bandpass(FS, 900.0, 1.2) }
+        let mut slap = [Biquad::default(); 2];
+        slap[0] = Biquad::bandpass(FS, 1250.0, 0.75);
+        slap[1].set_lowpass(FS, 2000.0, 0.707);
+        Self { t: 0.0, gap: FS / BLADE_HZ, amp: 1.0, drift: 0.0,
+               low: [Biquad::highpass(FS, 38.0), Biquad::lowpass(FS, 110.0), Biquad::lowpass(FS, 110.0)],
+               body: [Biquad::highpass(FS, 120.0), Biquad::lowpass(FS, 300.0), Biquad::lowpass(FS, 350.0)],
+               slap, hiss: [Biquad::highpass(FS, 3500.0), Biquad::lowpass(FS, 5500.0)], tones: [0.0; 6] }
     }
-    /// Liefert Geräusch und die Blattform (1 direkt nach dem Schlag, fällt dann ab).
+    /// Hüllkurve eines Luftstoßs: weicher Anstieg über `rise` Sekunden, dann Abfall mit Zeitkonstante `fall`.
+    /// Der Stoß liegt mitten im Abstand, so kann er vor dem Höhepunkt anschwellen.
+    #[inline]
+    fn puff(t: f32, rise: f32, fall: f32) -> f32 {
+        let r = rise * FS;
+        if t < r { let a = t / r; a * a * (3.0 - 2.0 * a) } else { (-(t - r) / (fall * FS)).exp() }
+    }
+    /// Liefert Geräusch und die Schlagform (1 im Schlag, fällt dann ab).
     #[inline]
     fn run(&mut self, rng: &mut Rng) -> (f32, f32) {
-        // Drehzahl schwankt leicht, sonst klingt es nach Maschine
-        self.wob += 0.31 / FS;
-        if self.wob >= 1.0 { self.wob -= 1.0 }
-        let rate = 12.5 * (1.0 + 0.015 * (TAU * self.wob).sin());
-        self.ph += rate / FS;
-        if self.ph >= 1.0 { self.ph -= 1.0; self.slap = 1.0; self.thump = 1.0; self.thump_ph = 0.0; }
-        let blade = (-self.ph * 6.0).exp();
+        self.t += 1.0;
+        if self.t >= self.gap {
+            self.t -= self.gap;
+            // Drehzahl wandert langsam, jeder Abstand schwankt zufällig, jeder Schlag ist anders laut
+            self.drift = (self.drift + rng.next() * 0.0015).clamp(-0.006, 0.006);
+            self.gap = FS / BLADE_HZ * (1.0 + self.drift + rng.next() * 0.05);
+            self.amp = (0.35 * rng.next()).exp();
+        }
+        let a = self.amp;
+        // mittlere und hohe Lagen: kurzer Stoß über tiefem Boden
+        let mid = 0.11 + 0.89 * a * Self::puff(self.t, 0.014, 0.007);
+        // Bass: breiter, dröhnt länger nach
+        let bass = 0.07 + 0.93 * a * Self::puff(self.t, 0.016, 0.040);
+        let hi = 0.45 + 0.55 * a * Self::puff(self.t, 0.012, 0.015);
         let n = rng.next();
-        // Schlag: kurzer, harter Rauschstoß im Mittenband, dazu der dumpfe Druckstoß
-        let a = self.slap_bp[0].run(n);
-        let s = self.slap_bp[1].run(a) * self.slap * self.slap * 2.2;
-        self.slap *= 0.99905;
-        self.thump_ph += 68.0 / FS;
-        let th = (TAU * self.thump_ph).sin() * self.thump * 0.5;
-        self.thump *= 0.9993;
-        // Luftrauschen, im Takt der Blätter moduliert
-        let a = self.wash_bp[0].run(n);
-        let w = self.wash_bp[1].run(a) * (0.25 + 0.75 * blade) * 0.9;
-        // Heckrotor: schnelles Flattern
-        self.tail += rate * 5.2 / FS;
-        if self.tail >= 1.0 { self.tail -= 1.0 }
-        let tr = self.tail_bp.run(n) * (0.5 + 0.5 * (TAU * self.tail).sin()) * 0.35;
-        // Turbine: leiser Pfeifton mit Oberton
-        self.turb += 1240.0 / FS;
-        if self.turb >= 1.0 { self.turb -= 1.0 }
-        let tu = (TAU * self.turb).sin() * 0.012 + (2.0 * TAU * self.turb).sin() * 0.006;
-        (s + th + w + tr + tu, blade)
+        let l = self.low.iter_mut().fold(n, |y, f| f.run(y));
+        let b = self.body.iter_mut().fold(n, |y, f| f.run(y));
+        let s = self.slap.iter_mut().fold(n, |y, f| f.run(y));
+        let h = self.hiss.iter_mut().fold(n, |y, f| f.run(y));
+        let mut tone = 0.0;
+        let rate = 1.0 + self.drift;
+        for (ph, (f, g)) in self.tones.iter_mut().zip(ROTOR_TONES) {
+            *ph += f * rate / FS;
+            if *ph >= 1.0 { *ph -= 1.0 }
+            tone += (TAU * *ph).sin() * g;
+        }
+        let y = l * bass * 0.85 + tone * (0.25 + 0.75 * bass) + b * mid * 1.7 + s * mid * 0.26 + h * hi * 0.015;
+        (y, mid)
+    }
+}
+
+/// Stimmverzerrer wie aus Entführer-Telefonaten im Film. Ein billiger Digitalchip tastet grob mit 8 kHz ab
+/// und hält jeden Wert, ohne zu glätten: Zischlaute werden körnig und metallisch. Ein Ringmodulator mit 52 Hz
+/// lässt die Stimme schnarren, eine kleine Blechresonanz (2,2 ms) gibt den Klang des Geräts.
+const DEV_LINE: usize = 128;
+struct Device { hold: f32, n: u8, ph: f32, line: [f32; DEV_LINE], w: usize }
+impl Device {
+    fn new() -> Self { Self { hold: 0.0, n: 0, ph: 0.0, line: [0.0; DEV_LINE], w: 0 } }
+    #[inline]
+    fn run(&mut self, x: f32, m: f32) -> f32 {
+        if self.n == 0 { self.hold = x }
+        self.n = (self.n + 1) % 6;
+        let z = x + (self.hold - x) * 0.7 * m;
+        self.ph += 52.0 / FS;
+        if self.ph >= 1.0 { self.ph -= 1.0 }
+        let a = 0.22 * m;
+        let z = z * (1.0 - a + a * (TAU * self.ph).sin());
+        let d = self.line[(self.w + DEV_LINE - 106) % DEV_LINE];
+        let y = z + d * 0.3 * m;
+        self.line[self.w] = y;
+        self.w = (self.w + 1) % DEV_LINE;
+        y * (1.0 - 0.15 * m)
+    }
+}
+
+/// Rückwürfe in einer Straße: die Häuserwände gegenüber werfen den Schall hin und her (Abstände leicht
+/// unregelmäßig, sonst klingt es nach Metall), dazu ein später Rückwurf von einem entfernten Gebäude.
+/// Jeder Rückwurf kommt dumpfer an als das Original, danach klingt alles über die Straße aus.
+const STREET: usize = 24_000;
+const TAPS: [(usize, f32); 6] = [(2_256, 0.38), (5_808, 0.27), (8_928, 0.19), (12_624, 0.13), (16_176, 0.09), (20_640, 0.14)];
+struct Street { line: Vec<f32>, w: usize, tone: [Biquad; 2], rev: Reverb }
+impl Street {
+    fn new() -> Self { Self { line: vec![0.0; STREET], w: 0, tone: [Biquad::highpass(FS, 280.0), Biquad::lowpass(FS, 2600.0)], rev: Reverb::new() } }
+    fn reset(&mut self) { self.line.fill(0.0); self.tone.iter_mut().for_each(Biquad::reset); self.rev.clear(); }
+    /// Liefert nur den Nachklang.
+    #[inline]
+    fn run(&mut self, x: f32) -> f32 {
+        self.line[self.w] = x;
+        let mut e = 0.0;
+        for (d, g) in TAPS { e += self.line[(self.w + STREET - d) % STREET] * g; }
+        self.w = (self.w + 1) % STREET;
+        let a = self.tone[0].run(e);
+        let e = self.tone[1].run(a);
+        e + self.rev.run(x * 0.35 + e, 0.75) * 0.5
     }
 }
 
@@ -108,6 +187,7 @@ pub struct VoiceChain {
     rng: Rng, nbp: [Biquad; 2],
     was_open: bool, open_env: f32, click: f32, tail: f32,
     rotor: Rotor, rot_gain: f32,
+    street: Street, device: Device,
     gain: f32,
 }
 
@@ -120,7 +200,7 @@ impl VoiceChain {
             comp: Compressor::new(3.0, 90.0), rng: Rng(0x9E37_79B9),
             nbp: [Biquad::highpass(FS, 500.0), Biquad::lowpass(FS, 2800.0)],
             was_open: false, open_env: 0.0, click: 0.0, tail: 0.0,
-            rotor: Rotor::new(), rot_gain: 0.0, gain: 1.0,
+            rotor: Rotor::new(), rot_gain: 0.0, street: Street::new(), device: Device::new(), gain: 1.0,
         };
         c.set(VoiceParams::CLEAN);
         c
@@ -131,6 +211,7 @@ impl VoiceChain {
         self.p = p;
         self.shift.ratio = (p.pitch / 12.0).exp2();
         self.shift.formant = (p.formant / 12.0).exp2();
+        self.shift.mask = p.mask > 0.5;
         for (i, q) in [0.541f32, 1.306].into_iter().enumerate() {
             if p.low_cut > 0.0 { self.hp[i].set_highpass(FS, p.low_cut, q); }
             if p.high_cut > 0.0 { self.lp[i].set_lowpass(FS, p.high_cut, q); }
@@ -153,6 +234,7 @@ impl VoiceChain {
         self.comb = [0.0; COMB];
         self.click = 0.0; self.tail = 0.0; self.open_env = 0.0; self.was_open = false;
         self.rotor = Rotor::new(); self.rot_gain = 0.0;
+        self.street.reset(); self.device = Device::new();
         self.gain = db_to_lin(p.gain_db);
         self.set(p);
     }
@@ -162,14 +244,16 @@ impl VoiceChain {
         let p = self.p;
         let mut y = if p.shifts() { self.shift.run(x) } else { x };
         if p.body > 0.0 { y = self.shelf.run(y); }
+        if p.device > 0.0 { y = self.device.run(y, p.device); }
         self.open_env += ((open as u8 as f32) - self.open_env) * if open { 0.004 } else { 0.0012 };
-        // Rotor vor den Filtern: er kommt über dasselbe Mikrofon und denselben Funk wie die Stimme
+        let mut rot = 0.0;
         if p.rotor > 0.0 || self.rot_gain > 1e-4 {
             let target = if open { p.rotor } else { 0.0 };
             self.rot_gain += (target - self.rot_gain) * if open { 1.0 / 2400.0 } else { 1.0 / 14_400.0 };
             let (r, blade) = self.rotor.run(&mut self.rng);
-            // die Stimme flattert leicht im Takt der Blätter
-            y = y * (1.0 - 0.12 * self.rot_gain * blade) + r * self.rot_gain * 0.16;
+            // der Luftstoß jedes Blatts drückt die Stimme kurz weg
+            y *= 1.0 - 0.15 * self.rot_gain * blade;
+            rot = r * self.rot_gain * ROTOR_LEVEL;
         }
         if p.low_cut > 0.0 { y = self.hp[0].run(y); y = self.hp[1].run(y); }
         if p.high_cut > 0.0 { y = self.lp[0].run(y); y = self.lp[1].run(y); }
@@ -205,9 +289,14 @@ impl VoiceChain {
                 self.tail *= 0.9994;
             }
         }
+        // Rotor zuletzt: Bass, Zerhacken und Zischen bleiben so voll wie in echt; Funkfilter, Kompressor
+        // und Verzerrung gelten nur der Stimme
+        y += rot;
         self.was_open = open;
         self.gain += (db_to_lin(p.gain_db) - self.gain) * 0.001;
-        y * self.gain
+        let y = y * self.gain;
+        // Hall im Freien zuletzt: die Straße wirft zurück, was aus dem Megafon kommt
+        if p.space > 0.0 { y + self.street.run(y) * p.space } else { y }
     }
 }
 

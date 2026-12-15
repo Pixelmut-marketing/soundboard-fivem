@@ -9,8 +9,13 @@ pub const LATENCY: usize = 1536;
 const DEC: usize = 4;
 const WIN: usize = 360; // 30 ms bei 12 kHz
 const LAG_MIN: usize = 24; // 500 Hz
-const LAG_MAX: usize = 160; // 75 Hz
+const LAG_MAX: usize = 240; // 50 Hz: tiefe Stimmen fallen am Satzende bis 60 Hz
 const DN: usize = 1024;
+/// Kurzes Fenster für den Wortanfang (16 ms)
+const WIN_ONSET: usize = 192;
+/// Vorgriff beim lückenlosen Verstellen (16 ms): die Körner laufen so weit hinter dem Eingang her, dass die
+/// Tonhöhe eines Wortes schon erkannt ist, bevor sein erstes Korn entsteht. Liegt in der festen Verzögerung.
+const LOOK: f64 = 768.0;
 
 pub struct Shifter {
     inp: Vec<f32>, low: Vec<f32>, out: Vec<f32>, n: u64,
@@ -23,6 +28,10 @@ pub struct Shifter {
     mark: f64,  // letzte Analysemarke (Eingangszeit)
     ts: f64,    // nächste Synthesemarke (Eingangszeit)
     pub ratio: f32, pub formant: f32,
+    /// Lückenlos verstellen: wo keine Tonhöhe erkannt wird (Wortanfang, Hauchlaut, Knarren, Flüstern),
+    /// wird trotzdem verschoben statt das Original durchzureichen
+    pub mask: bool,
+    seed: u32,
 }
 
 impl Shifter {
@@ -30,7 +39,7 @@ impl Shifter {
         Self {
             inp: vec![0.0; N], low: vec![0.0; N], out: vec![0.0; N], n: N as u64,
             dec: vec![0.0; DN], dn: 0, lp: [Biquad::lowpass(FS, 900.0); 2],
-            period: 240.0, voiced: false, jump: 0, locked: false, local: 240.0, mark: N as f64, ts: N as f64, ratio: 1.0, formant: 1.0,
+            period: 240.0, voiced: false, jump: 0, locked: false, local: 240.0, mark: N as f64, ts: N as f64, ratio: 1.0, formant: 1.0, mask: false, seed: 0x2545_F491,
         }
     }
     pub fn reset(&mut self) {
@@ -46,25 +55,41 @@ impl Shifter {
     /// Erkannte Grundfrequenz, 0 wenn stimmlos.
     pub fn f0(&self) -> f32 { if self.voiced { FS / self.period } else { 0.0 } }
 
-    fn detect(&mut self) {
-        let need = WIN + LAG_MAX;
-        let at = |k: usize| self.dec[(self.dn + DN - need + k) & (DN - 1)];
-        let mut buf = [0f32; WIN + LAG_MAX];
-        for (k, b) in buf.iter_mut().enumerate() { *b = at(k); }
-        let x = &buf[LAG_MAX..];
-        let ex: f32 = x.iter().map(|v| v * v).sum();
-        if ex < WIN as f32 * 1e-7 { self.voiced = false; return; }
+    /// Normierte Ähnlichkeit der letzten `win` Werte mit sich selbst, um jede Verschiebung versetzt; dazu der
+    /// beste Wert. Negativ, wenn es zu leise ist.
+    fn corr(buf: &[f32; WIN + LAG_MAX], win: usize) -> ([f32; LAG_MAX + 2], f32) {
         let mut r = [0f32; LAG_MAX + 2];
+        let x = &buf[WIN + LAG_MAX - win..];
+        let ex: f32 = x.iter().map(|v| v * v).sum();
+        if ex < win as f32 * 1e-7 { return (r, -1.0) }
         let mut best = 0f32;
         for lag in LAG_MIN - 1..=LAG_MAX {
-            let y = &buf[LAG_MAX - lag..LAG_MAX - lag + WIN];
+            let o = WIN + LAG_MAX - win - lag;
+            let y = &buf[o..o + win];
             let (mut c, mut e) = (0f32, 0f32);
             for (a, b) in x.iter().zip(y) { c += a * b; e += b * b; }
             r[lag] = 2.0 * c / (ex + e + 1e-9);
             if lag >= LAG_MIN { best = best.max(r[lag]); }
         }
+        (r, best)
+    }
+
+    fn detect(&mut self) {
+        let need = WIN + LAG_MAX;
+        let at = |k: usize| self.dec[(self.dn + DN - need + k) & (DN - 1)];
+        let mut buf = [0f32; WIN + LAG_MAX];
+        for (k, b) in buf.iter_mut().enumerate() { *b = at(k); }
+        let (mut r, mut best) = Self::corr(&buf, WIN);
+        if best < 0.0 { self.voiced = false; return; }
         // Hysterese: einmal stimmhaft, bleibt es bei leicht schwächerer Periodizität
-        if best < if self.voiced { 0.5 } else { 0.65 } { self.voiced = false; return; }
+        let mut thr = if self.voiced { 0.5 } else { 0.65 };
+        if best < thr && self.mask && !self.voiced {
+            // Wortanfang: im langen Fenster liegt noch Stille. Das kurze Fenster sieht nur die letzten 16 ms
+            // und erkennt die Stimme so viel früher; es muss dafür deutlicher periodisch sein.
+            (r, best) = Self::corr(&buf, WIN_ONSET);
+            thr = 0.75;
+        }
+        if best < thr { self.voiced = false; return; }
         // erster lokaler Gipfel nahe am Maximum, vermeidet Oktavfehler
         let mut pick = 0;
         for lag in LAG_MIN..LAG_MAX {
@@ -138,10 +163,23 @@ impl Shifter {
         (c + bi) as f64 + off as f64
     }
 
+    /// Halbe Kornbreite (Eingang) der Rückfallebene: so breit wie die feste Verzögerung erlaubt, höchstens 10 ms
+    fn mask_half(&self) -> f64 {
+        let q = self.ratio.clamp(0.4, 2.5) as f64;
+        ((LATENCY as f64 - 20.0) / (1.0 + 1.0 / q)).min(480.0)
+    }
+    /// So viel Eingang muss hinter der nächsten Marke schon vorliegen: eine Periode Fensterhälfte plus
+    /// 0,12 Perioden Suchbereich, beim lückenlosen Verstellen mindestens der Vorgriff.
+    fn need(&self) -> f64 {
+        let p = if self.voiced { self.period as f64 } else { 240.0 };
+        if !self.mask { return p * 1.13 }
+        let base = if self.voiced { p * 1.13 } else { self.mask_half() };
+        base.max(LOOK)
+    }
+
     fn grain(&mut self) {
         let f = self.formant.clamp(0.5, 2.0) as f64;
-        let maxp = (LATENCY as f64 - 16.0) / (1.15 + 1.0 / f);
-        let est = if self.voiced { (self.period as f64).min(maxp) } else { 240.0 };
+        let est = if self.voiced { self.period as f64 } else { 240.0 };
         // Analysemarke in Periodenschritten bis höchstens ts führen
         while self.mark + est <= self.ts {
             let guess = self.mark + est;
@@ -152,13 +190,30 @@ impl Shifter {
             self.mark = m;
         }
         // Abstand der Körner aus den Marken statt aus der groben Schätzung: kein zusätzliches Zittern
-        let p = if self.voiced && self.locked { self.local.min(maxp) } else { est };
-        let ratio = if self.voiced { self.ratio.clamp(0.4, 2.5) as f64 } else { 1.0 };
-        // Stimmlose Laute (s, f, sch, Atem) unverändert durchreichen: Körner mit verschobener Klangfarbe
-        // würden ihnen ein Schnarren im Kornabstand aufprägen
-        let f = if self.voiced { f } else { 1.0 };
-        let half = p / f;
-        let spacing = p / ratio;
+        let p = if self.voiced && self.locked { self.local } else { est };
+        let ratio = self.ratio.clamp(0.4, 2.5) as f64;
+        let (half, spacing, f) = if self.voiced {
+            // Sehr tiefe Stimmen: das Korn wird schmaler als die Periode, damit es noch in die feste
+            // Verzögerung passt. Die Tonhöhe hängt nur am Abstand der Körner und bleibt richtig.
+            ((p / f).min(LATENCY as f64 - self.need() - 0.02 * p - 12.0), p / ratio, f)
+        } else if self.mask {
+            // Rückfallebene ohne Tonhöhe: breite Körner, um den Faktor der Tonhöhe umgerechnet. Alles darin,
+            // auch eine nicht erkannte Stimme, klingt um genau so viel tiefer oder höher. Der Abstand der
+            // Körner springt zufällig, sonst entstünde ein Schnarren im Kornabstand.
+            self.seed ^= self.seed << 13; self.seed ^= self.seed >> 17; self.seed ^= self.seed << 5;
+            let r = (self.seed >> 8) as f64 / (1u32 << 24) as f64;
+            let half = (self.mask_half() / ratio).min(LATENCY as f64 - self.need() - 12.0);
+            // Lesestelle frei an der Eingangszeit statt am Periodenraster, leicht verwürfelt: so bleibt auch
+            // von einer knarrenden, nicht erkannten Stimme kein Pulsabstand übrig
+            self.seed ^= self.seed << 13; self.seed ^= self.seed >> 17; self.seed ^= self.seed << 5;
+            let r2 = (self.seed >> 8) as f64 / (1u32 << 24) as f64;
+            self.mark = self.ts - half * ratio * 0.5 * r2;
+            (half, half * (0.75 + 0.5 * r), ratio)
+        } else {
+            // Stimmlose Laute (s, f, sch, Atem) unverändert durchreichen: Körner mit verschobener Klangfarbe
+            // würden ihnen ein Schnarren im Kornabstand aufprägen
+            (p, p, 1.0)
+        };
         let gain = (spacing / half) as f32;
         let center = self.ts + LATENCY as f64;
         let start = (center - half).ceil() as u64;
@@ -184,17 +239,14 @@ impl Shifter {
         if self.n % DEC as u64 == 0 {
             self.dec[self.dn & (DN - 1)] = l;
             self.dn = (self.dn + 1) & (DN - 1);
-            if self.n % 256 == 0 { self.detect(); }
+            // Beim lückenlosen Verstellen wird ohne erkannte Tonhöhe doppelt so oft geprüft: ein Wort ist schneller erkannt
+            if self.n % 256 == 0 || (self.mask && !self.voiced && self.n % 128 == 0) { self.detect(); }
         }
         let o = self.out[i];
         self.out[i] = 0.0;
         self.n += 1;
-        let f = self.formant.clamp(0.5, 2.0) as f64;
-        let maxp = (LATENCY as f64 - 16.0) / (1.15 + 1.0 / f);
         loop {
-            let p = if self.voiced { (self.period as f64).min(maxp) } else { 240.0 };
-            // Eine Periode Fensterhälfte plus 0,12 Perioden Suchbereich müssen vorliegen
-            if self.ts + p * 1.13 + 4.0 > self.n as f64 { break; }
+            if self.ts + self.need() + 4.0 > self.n as f64 { break; }
             self.grain();
         }
         o
