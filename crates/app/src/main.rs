@@ -52,11 +52,24 @@ fn open_file(p: &std::path::Path) {
 }
 /// Stream-Deck-Plugin, liegt neben dem Programm; ein Doppelklick darauf installiert es in die Stream-Deck-App
 fn deck_file() -> Option<PathBuf> {
-    let p = std::env::current_exe().ok()?.parent()?.join("Soundboard.streamDeckPlugin");
+    let p = std::env::current_exe().ok()?.parent()?.join("Decoy.streamDeckPlugin");
     p.is_file().then_some(p)
 }
-fn deck_installed() -> bool {
-    std::env::var_os("APPDATA").is_some_and(|a| PathBuf::from(a).join("Elgato/StreamDeck/Plugins/de.pixelmut.soundboard.sdPlugin").is_dir())
+fn deck_installed() -> bool { deck_version().is_some() }
+/// Version des installierten Plugins ("" wenn unlesbar), None wenn keins installiert ist
+fn deck_version() -> Option<String> {
+    let dir = PathBuf::from(std::env::var_os("APPDATA")?).join("Elgato/StreamDeck/Plugins/de.pixelmut.soundboard.sdPlugin");
+    if !dir.is_dir() { return None }
+    Some(std::fs::read_to_string(dir.join("manifest.json")).ok().and_then(|t| manifest_version(&t)).unwrap_or_default())
+}
+fn manifest_version(t: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(t).ok()?;
+    v.get("Version")?.as_str().map(str::to_string)
+}
+/// Ist ein älteres Plugin installiert als das, das Decoy mitbringt? Dann fehlen ihm neue Tasten.
+fn deck_outdated() -> bool {
+    let ours = manifest_version(include_str!("../../../streamdeck/de.pixelmut.soundboard.sdPlugin/manifest.json"));
+    deck_version().is_some_and(|v| Some(v) != ours)
 }
 /// Kurzbeschreibung der Stimmen in der Reihenfolge von `Preset::builtins`
 fn note(builtin: Option<u8>) -> &'static str {
@@ -117,7 +130,7 @@ fn apply(a: &mut App) {
     let r = &v.running;
     w.set_setup(Setup { cable: s(r.cable.as_deref().unwrap_or("")), mic: s(r.mic.as_deref().unwrap_or("")), head: s(r.headphones.as_deref().unwrap_or("")), problem: s(r.problem.as_deref().unwrap_or("")),
         sync: s(sync_state(r, c, v.route_ms)), sync_ok: r.mic.is_some() && r.headphones.is_some(), measured: c.sync.is_some(), tools: v.tools, recording: v.recording, calibrating: v.calibrating, has_rec: v.has_recording,
-        key_stop: key(&c.key_stop), key_mute: key(&c.key_mute), key_music: key(&c.key_music), deck: deck_installed() });
+        key_stop: key(&c.key_stop), key_mute: key(&c.key_mute), key_music: key(&c.key_music), deck: deck_installed(), deck_old: deck_outdated() });
     let list = |d: &[audio::Dev], run: &Option<String>| ModelRc::new(VecModel::from(d.iter().map(|x| DevItem { id: s(&x.id), name: s(&x.name), active: run.as_deref() == Some(x.name.as_str()) }).collect::<Vec<_>>()));
     w.set_mics(list(&v.devices.inputs, &r.mic));
     w.set_heads(list(&v.devices.outputs, &r.headphones));
@@ -188,6 +201,7 @@ fn create() -> Result<(), slint::PlatformError> {
     let sounds = Rc::new(VecModel::default());
     w.set_sounds(ModelRc::from(sounds.clone()));
     w.on_play(|i| send(Msg::Play(i as u32)));
+    w.on_stop_sound(|i| send(Msg::StopSound(i as u32)));
     w.on_preview(|i| send(Msg::Preview(i as u32)));
     w.on_select_sound(|i| { with(|a| { a.sel = i as u32; apply(a) }); });
     w.on_rename_sound(|i, t| if !t.trim().is_empty() { send(Msg::Rename(i as u32, t.to_string())) });
@@ -230,7 +244,7 @@ fn create() -> Result<(), slint::PlatformError> {
         "tools" => send(Msg::InstallTools),
         "streamdeck" => match deck_file() {
             Some(p) => open_file(&p),
-            None => send(Msg::Status("Die Plugin-Datei fehlt. Bitte das Soundboard neu installieren.".into())),
+            None => send(Msg::Status("Die Plugin-Datei fehlt. Bitte Decoy neu installieren.".into())),
         },
         "save-rec" => if let Some(p) = rfd::FileDialog::new().set_file_name("testaufnahme.wav").add_filter("WAV", &["wav"]).save_file() { send(Msg::SaveRecording(p)) },
         _ => {}
@@ -334,9 +348,30 @@ fn shots() {
                 let on = v.0.contains("laeuft") || v.0 == "gross";
                 w.set_song_on(on); w.set_song_paused(false); w.set_song_title(s(if on { "Bohemian Rhapsody (Karaoke-Version)" } else { "" }));
                 w.set_song_pos(s("1:23")); w.set_song_len(s("5:55")); w.set_song_progress(if on { 0.23 } else { 0.0 });
+                // dazu ein laufender Sound mit Stopp-Knopf
+                with(|a| { let mut p = a.live.playing.lock().unwrap(); p.clear(); if on { p.push(core::Playing::demo(2, 100, 40)) } });
             }
             2 => { let b = w.window().take_snapshot().expect("Foto"); std::fs::write(format!("{dir}/{}_{}x{}.rgba", v.0, b.width(), b.height()), b.as_bytes()).unwrap(); }
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    /// Ein älteres installiertes Stream-Deck-Plugin wird erkannt, das mitgelieferte gilt als aktuell
+    #[test]
+    fn altes_plugin_erkennen() {
+        let root = std::env::temp_dir().join(format!("sbdeck{}", std::process::id()));
+        let dir = root.join("Elgato/StreamDeck/Plugins/de.pixelmut.soundboard.sdPlugin");
+        std::fs::create_dir_all(&dir).unwrap();
+        unsafe { std::env::set_var("APPDATA", &root) }
+        let ours = include_str!("../../../streamdeck/de.pixelmut.soundboard.sdPlugin/manifest.json");
+        std::fs::write(dir.join("manifest.json"), ours).unwrap();
+        assert!(super::deck_installed() && !super::deck_outdated());
+        std::fs::write(dir.join("manifest.json"), r#"{ "Name": "Decoy", "Version": "1.0.0.0" }"#).unwrap();
+        assert!(super::deck_installed() && super::deck_outdated());
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!super::deck_installed() && !super::deck_outdated());
+    }
 }

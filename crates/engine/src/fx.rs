@@ -21,9 +21,11 @@ pub struct VoiceParams {
     /// 0..1
     pub rotor: f32,
     /// 0..1
+    /// 0..1, Verdichtung, bezogen auf den eigenen Sprechpegel: wirkt bei jedem Effekt gleich stark
     pub compress: f32,
     pub gain_db: f32,
-    /// 0..1, Brustton: hebt die Tiefen um bis zu 7 dB
+    /// 0..1, Brustton: hebt den tiefen Teil der Stimme um bis zu 10 dB, bei abgeschnittenen Tiefen
+    /// direkt über der Schnittkante (sonst ginge er im Filter verloren)
     pub body: f32,
     /// 0..1, Trichter: metallische Resonanzen und kurzer Nachklang im Horn
     pub horn: f32,
@@ -40,15 +42,15 @@ impl VoiceParams {
     pub const CLEAN: Self = Self { pitch: 0.0, formant: 0.0, low_cut: 0.0, high_cut: 0.0, drive: 0.0, presence: 0.0, noise: 0.0, squelch: 0.0, rotor: 0.0, compress: 0.0, gain_db: 0.0, body: 0.0, horn: 0.0, space: 0.0, mask: 0.0, device: 0.0 };
     /// Erpresser am Telefon wie im Film: tief, rau, durch einen Stimmverzerrer und die Telefonleitung.
     /// Lückenlos verstellt, auch beim Flüstern kommt nie die echte Stimme durch.
-    pub const CRIME: Self = Self { pitch: -7.0, formant: -4.0, low_cut: 260.0, high_cut: 3600.0, drive: 0.3, presence: 0.35, compress: 0.7, body: 0.35,
+    pub const CRIME: Self = Self { pitch: -7.0, formant: -4.0, low_cut: 260.0, high_cut: 3600.0, drive: 0.3, presence: 0.35, compress: 0.7, body: 0.25,
         gain_db: 1.0, mask: 1.0, device: 0.7, ..Self::CLEAN };
     pub const BRIGHT: Self = Self { pitch: 4.0, formant: 2.0, ..Self::CLEAN };
     /// Dieselbe Person, nur tiefer und voller: Klangfarbe kaum verschoben, dafür Brustton
-    pub const DARK: Self = Self { pitch: -3.0, formant: -1.0, body: 0.6, compress: 0.25, ..Self::CLEAN };
+    pub const DARK: Self = Self { pitch: -3.0, formant: -1.0, body: 0.4, compress: 0.7, gain_db: -3.0, ..Self::CLEAN };
     /// Klang wie in 0.1.1, dazu der Hall einer Straße
     pub const MEGAPHONE: Self = Self { low_cut: 480.0, high_cut: 3800.0, drive: 0.55, presence: 0.9, compress: 0.7, gain_db: -1.0, space: 0.6, ..Self::CLEAN };
-    pub const RADIO: Self = Self { low_cut: 350.0, high_cut: 3000.0, drive: 0.35, presence: 0.45, noise: 0.22, squelch: 0.8, compress: 0.8, ..Self::CLEAN };
-    pub const HELI: Self = Self { low_cut: 300.0, high_cut: 3200.0, drive: 0.4, presence: 0.5, noise: 0.12, squelch: 0.5, rotor: 0.6, compress: 0.85, ..Self::CLEAN };
+    pub const RADIO: Self = Self { low_cut: 350.0, high_cut: 3000.0, drive: 0.35, presence: 0.45, noise: 0.22, squelch: 0.8, compress: 0.45, ..Self::CLEAN };
+    pub const HELI: Self = Self { low_cut: 300.0, high_cut: 3200.0, drive: 0.4, presence: 0.5, noise: 0.12, squelch: 0.5, rotor: 0.6, compress: 0.7, ..Self::CLEAN };
     fn shifts(&self) -> bool { self.pitch.abs() > 0.01 || self.formant.abs() > 0.01 }
     pub fn latency(&self) -> usize { if self.shifts() { pitch::LATENCY } else { 0 } }
 }
@@ -141,15 +143,17 @@ impl Device {
     fn new() -> Self { Self { hold: 0.0, n: 0, ph: 0.0, line: [0.0; DEV_LINE], w: 0 } }
     #[inline]
     fn run(&mut self, x: f32, m: f32) -> f32 {
+        // Über 70 % (Krimi) wird das Gerät noch deutlich billiger: gröber, schnarrender, blecherner
+        let e = (m - 0.7).max(0.0).powi(2);
         if self.n == 0 { self.hold = x }
         self.n = (self.n + 1) % 6;
-        let z = x + (self.hold - x) * 0.7 * m;
+        let z = x + (self.hold - x) * (0.7 * m + 2.0 * e).min(1.0);
         self.ph += 52.0 / FS;
         if self.ph >= 1.0 { self.ph -= 1.0 }
-        let a = 0.22 * m;
+        let a = 0.22 * m + 1.5 * e;
         let z = z * (1.0 - a + a * (TAU * self.ph).sin());
         let d = self.line[(self.w + DEV_LINE - 106) % DEV_LINE];
-        let y = z + d * 0.3 * m;
+        let y = z + d * (0.3 * m + 1.2 * e);
         self.line[self.w] = y;
         self.w = (self.w + 1) % DEV_LINE;
         y * (1.0 - 0.15 * m)
@@ -189,7 +193,16 @@ pub struct VoiceChain {
     rotor: Rotor, rot_gain: f32,
     street: Street, device: Device,
     gain: f32,
+    /// Sprechpegel vor der Verdichtung (Leistung, über gut 1 s) und Zähler für das Nachführen der Schwelle
+    lvl: f32, tick: u32,
+    /// Pegel nach der Verdichtung (vor dem Ausgleich) und der Ausgleich selbst: Verdichtung ändert die
+    /// Dynamik, nicht die Lautstärke, egal wie spitz die Stimme ist
+    lvl_c: f32, makeup: f32,
+    /// Wie lange schon gesprochen wurde (Samples): am Anfang lernt der Sprechpegel schneller
+    seen: u32,
 }
+/// Brustton bei 100 %
+const BODY_DB: f32 = 10.0;
 
 impl VoiceChain {
     pub fn new() -> Self {
@@ -201,6 +214,7 @@ impl VoiceChain {
             nbp: [Biquad::highpass(FS, 500.0), Biquad::lowpass(FS, 2800.0)],
             was_open: false, open_env: 0.0, click: 0.0, tail: 0.0,
             rotor: Rotor::new(), rot_gain: 0.0, street: Street::new(), device: Device::new(), gain: 1.0,
+            lvl: 1e-3, tick: 0, lvl_c: 1e-3, makeup: 1.0, seen: 0,
         };
         c.set(VoiceParams::CLEAN);
         c
@@ -208,6 +222,8 @@ impl VoiceChain {
     pub fn params(&self) -> &VoiceParams { &self.p }
     /// Parameter ändern, ohne den Klangzustand zu verlieren (Regler).
     pub fn set(&mut self, p: VoiceParams) {
+        // Verdichtung kommt neu dazu: Ausgleich bei 0 dB beginnen
+        if self.p.compress == 0.0 && p.compress > 0.0 { self.lvl_c = self.lvl }
         self.p = p;
         self.shift.ratio = (p.pitch / 12.0).exp2();
         self.shift.formant = (p.formant / 12.0).exp2();
@@ -217,14 +233,17 @@ impl VoiceChain {
             if p.high_cut > 0.0 { self.lp[i].set_lowpass(FS, p.high_cut, q); }
         }
         self.pres.set_peak(FS, 1600.0, 0.9, p.presence * 10.0);
-        self.shelf.set_lowshelf(FS, 220.0, p.body * 7.0);
+        // Brustton: ohne Tiefenfilter die Tiefen der Stimme, mit Filter direkt über dessen Kante
+        if p.low_cut > 0.0 { self.shelf.set_peak(FS, (p.low_cut * 1.35).max(180.0), 0.8, p.body * BODY_DB) }
+        else { self.shelf.set_lowshelf(FS, 250.0, p.body * BODY_DB) }
         // Trichter: zwei harte Resonanzen, die den Klang strahlen lassen
         self.horn[0].set_peak(FS, 2350.0, 3.5, p.horn * 9.0);
         self.horn[1].set_peak(FS, 3600.0, 4.5, p.horn * 6.0);
         self.post.set_lowpass(FS, if p.high_cut > 0.0 { p.high_cut * 1.15 } else { 18_000.0 }, 0.707);
-        self.comp.thr = -20.0 - 8.0 * p.compress;
+        // Schwelle folgt dem Sprechpegel (siehe `run`); die Aufholverstärkung gleicht die mittlere Absenkung aus
         self.comp.ratio = 1.0 + 5.0 * p.compress;
-        self.comp.makeup = 7.0 * p.compress;
+        self.comp.makeup = 0.0;
+        self.comp.thr = 10.0 * self.lvl.max(1e-9).log10() + 6.0 - 14.0 * p.compress;
     }
     /// Frisch starten, z. B. beim Wechsel des Presets.
     pub fn restart(&mut self, p: VoiceParams) {
@@ -243,7 +262,6 @@ impl VoiceChain {
     pub fn run(&mut self, x: f32, open: bool) -> f32 {
         let p = self.p;
         let mut y = if p.shifts() { self.shift.run(x) } else { x };
-        if p.body > 0.0 { y = self.shelf.run(y); }
         if p.device > 0.0 { y = self.device.run(y, p.device); }
         self.open_env += ((open as u8 as f32) - self.open_env) * if open { 0.004 } else { 0.0012 };
         let mut rot = 0.0;
@@ -257,6 +275,7 @@ impl VoiceChain {
         }
         if p.low_cut > 0.0 { y = self.hp[0].run(y); y = self.hp[1].run(y); }
         if p.high_cut > 0.0 { y = self.lp[0].run(y); y = self.lp[1].run(y); }
+        if p.body > 0.0 { y = self.shelf.run(y); }
         if p.presence > 0.0 { y = self.pres.run(y); }
         if p.horn > 0.0 {
             y = self.horn[0].run(y);
@@ -268,7 +287,22 @@ impl VoiceChain {
             self.cw = (self.cw + 1) % COMB;
             y *= 1.0 - 0.25 * p.horn;
         }
-        if p.compress > 0.0 { y = self.comp.run(y); }
+        // Verdichtung: Schwelle 6 dB über dem eigenen Sprechpegel, bei 100 % 8 dB darunter. Fest eingestellt
+        // käme eine gefilterte Stimme (Funk, Telefon) gar nicht erst bis zur Schwelle
+        // die ersten 2 s Sprechen lernt der Pegel in 0,25 s, danach über gut 1 s
+        let k = if self.seen < 96_000 { 1.0 / 12_000.0 } else { 1.0 / 60_000.0 };
+        if open { self.seen = self.seen.saturating_add(1); self.lvl += (y * y - self.lvl) * k; }
+        if p.compress > 0.0 {
+            self.tick += 1;
+            if self.tick >= 48 {
+                self.tick = 0;
+                self.comp.thr = 10.0 * self.lvl.max(1e-9).log10() + 6.0 - 14.0 * p.compress;
+                self.makeup = (self.lvl / self.lvl_c.max(1e-12)).sqrt().clamp(1.0, 8.0);
+            }
+            let c = self.comp.run(y);
+            if open { self.lvl_c += (c * c - self.lvl_c) * k; }
+            y = c * self.makeup;
+        }
         if p.drive > 0.0 {
             let g = 1.0 + 18.0 * p.drive * p.drive;
             let k = 1.0 / (g.powf(0.62));

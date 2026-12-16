@@ -1,4 +1,4 @@
-// Stream-Deck-Plugin für das Soundboard. Spricht mit der App über ihren kleinen Steuerdienst auf 127.0.0.1
+// Stream-Deck-Plugin für Decoy (früher Soundboard). Spricht mit der App über ihren kleinen Steuerdienst auf 127.0.0.1
 // und hält die Tasten aktuell: Namen, aktive Stimme, laufender Song. Ohne Fremdpakete, nur Node.js 24.
 'use strict';
 const http = require('node:http');
@@ -33,6 +33,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // Bilder für die Musik-Taste je nach Aufgabe (Start/Pause nutzt die beiden Zustände aus dem Manifest)
 const image = (n) => 'data:image/svg+xml;charset=utf8,' + encodeURIComponent(fs.readFileSync(path.join(__dirname, '..', 'imgs', n + '.svg'), 'utf8'));
 const MUSIC_IMG = { stop: image('k-music-stop'), restart: image('k-restart') };
+// Sound-Taste, die beim zweiten Druck stoppt: solange der Sound läuft, zeigt sie das Stopp-Zeichen
+const SOUND_STOP_IMG = image('k-sound-stop');
 
 /** Kontext → { action, settings, state, title, image } aller sichtbaren Tasten */
 const keys = new Map();
@@ -49,6 +51,8 @@ function voiceIndex(s) {
 	return v ? v.i : null;
 }
 const playing = () => (board && board.music) || null;
+/** Läuft dieser Sound gerade (auch mehrfach übereinander)? */
+const soundOn = (id) => id != null && list('playing').includes(id);
 
 /** Lange Namen auf bis zu drei Zeilen umbrechen, so passen sie auf eine Taste */
 function wrap(t) {
@@ -72,12 +76,16 @@ function paint(ctx) {
 	if (kind === 'sound') {
 		const x = list('sounds').find((x) => x.id === s.id);
 		title = named ? (x ? x.name : s.name || 'Sound wählen') : undefined;
+		state = soundOn(s.id) ? 1 : 0;
+		img = s.again === 'stop' && state ? SOUND_STOP_IMG : null;
 	} else if (kind === 'voice') {
 		const i = voiceIndex(s);
 		state = board && i !== null && board.voice === i ? 1 : 0;
 		title = named ? s.name || 'Stimme wählen' : undefined;
 	} else if (kind === 'voice-off') {
 		state = list('voices').some((v) => v.off && v.i === board.voice) ? 1 : 0;
+	} else if (kind === 'mute') {
+		state = board && board.muted ? 1 : 0;
 	} else if (kind === 'music') {
 		const mode = s.mode || 'toggle';
 		if (mode === 'toggle') { state = m && !m.paused ? 1 : 0; title = state ? 'Pause' : 'Play'; img = null; }
@@ -103,12 +111,14 @@ function refresh() { for (const c of keys.keys()) paint(c); for (const c of open
 async function press(ctx, action, s) {
 	const kind = action.slice(A.length), m = playing();
 	let p = null;
-	if (kind === 'sound') p = s.id != null && (!board || list('sounds').some((x) => x.id === s.id)) ? `/sound/${s.id}` : null;
+	// Sound: nochmal drücken startet neu (wie bisher) oder stoppt, je nach Einstellung der Taste
+	if (kind === 'sound') p = s.id != null && (!board || list('sounds').some((x) => x.id === s.id)) ? `/sound/${s.id}${s.again === 'stop' ? '/toggle' : ''}` : null;
 	else if (kind === 'voice') { const i = voiceIndex(s); p = i !== null ? `/voice/${i}` : null; }
 	else if (kind === 'voice-off') p = '/voice-off';
 	else if (kind === 'music') p = `/music/${['toggle', 'stop', 'restart'].includes(s.mode) ? s.mode : 'toggle'}`;
 	else if (kind === 'song') p = s.id == null ? null : m && m.song === s.id ? '/music/toggle' : `/song/${s.id}`;
 	else if (kind === 'stop') p = '/stop';
+	else if (kind === 'mute') p = '/mute';
 	if (!p) return send({ event: 'showAlert', context: ctx });
 	try { await call(p); } catch { send({ event: 'showAlert', context: ctx }); }
 }

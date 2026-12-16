@@ -2,7 +2,7 @@
 <html lang="de">
 <head>
 <meta charset="utf-8">
-<title>Soundboard</title>
+<title>Decoy</title>
 <style>
 	:root { --bg: #2d2d2d; --field: #3d3d3d; --line: #4a4a4a; --text: #d8d8d8; --dim: #9a9a9a; --accent: #f0a35e; }
 	* { box-sizing: border-box; }
@@ -20,7 +20,7 @@
 </style>
 </head>
 <body>
-<div class="off" id="offline" hidden>Das Soundboard ist gerade nicht gestartet. Starte es, dann erscheinen hier deine Sounds, Stimmen und Songs.</div>
+<div class="off" id="offline" hidden>Decoy ist gerade nicht gestartet. Starte es, dann erscheinen hier deine Sounds, Stimmen und Songs.</div>
 
 <div class="row" id="pick-row" hidden><label for="pick" id="pick-label">Auswahl</label><select id="pick"></select></div>
 <div class="row" id="mode-row" hidden><label for="mode">Taste macht</label>
@@ -28,6 +28,12 @@
 		<option value="toggle">Start / Pause</option>
 		<option value="stop">Stopp</option>
 		<option value="restart">Von vorne</option>
+	</select>
+</div>
+<div class="row" id="again-row" hidden><label for="again">Nochmal drücken</label>
+	<select id="again">
+		<option value="restart">Startet ihn neu</option>
+		<option value="stop">Stoppt ihn</option>
 	</select>
 </div>
 <div class="row" id="name-row" hidden><label></label><label class="check"><input type="checkbox" id="showName" checked>Namen auf der Taste zeigen</label></div>
@@ -39,12 +45,13 @@ let ws, uuid, action, settings = {}, board = null;
 const $ = (id) => document.getElementById(id);
 const kind = () => (action || '').replace('de.pixelmut.soundboard.', '');
 const TEXT = {
-	'sound': 'Ein Druck spielt den Sound ab, über deine Lautstärke-Einstellungen im Soundboard.',
+	'sound': 'Ein Druck spielt den Sound ab, über deine Lautstärke-Einstellungen in Decoy. Die Taste leuchtet, solange er läuft. Drückst du dann nochmal, startet er neu oder stoppt, je nach Einstellung oben.',
 	'voice': 'Schaltet diese Stimme ein. Die Taste leuchtet, solange sie aktiv ist.',
 	'voice-off': 'Beendet jeden Stimmeffekt: die anderen hören wieder deine echte Stimme. Die Taste leuchtet, solange kein Effekt aktiv ist.',
 	'music': 'Start / Pause startet den zuletzt gewählten Song oder den ersten in der Liste.',
 	'song': 'Ein Druck spielt diesen Song. Läuft er schon, pausiert ein weiterer Druck ihn.',
 	'stop': 'Stoppt alle Sounds und die Musik.',
+	'mute': 'Schaltet dein Mikrofon stumm und wieder an, wie die Stumm-Taste in Decoy. Die Taste leuchtet rot, solange du stumm bist. Sounds und Musik laufen weiter.',
 };
 
 function save() { ws.send(JSON.stringify({ event: 'setSettings', context: uuid, payload: settings })); }
@@ -55,6 +62,8 @@ function fill() {
 	$('note').textContent = TEXT[k] || '';
 	$('mode-row').hidden = k !== 'music';
 	$('mode').value = settings.mode || 'toggle';
+	$('again-row').hidden = k !== 'sound';
+	$('again').value = settings.again === 'stop' ? 'stop' : 'restart';
 	const pick = { sound: ['Sound', 'sounds'], voice: ['Stimme', 'voices'], song: ['Song', 'songs'] }[k];
 	$('pick-row').hidden = !pick;
 	$('name-row').hidden = !pick;
@@ -66,12 +75,12 @@ function fill() {
 	const items = ((board && board[pick[1]]) || []).filter((x) => !x.off).map((x) =>
 		k === 'voice' ? { v: x.name, t: x.name } : { v: String(x.id), t: k === 'song' ? x.title : x.name });
 	const cur = k === 'voice' ? settings.name : settings.id != null ? String(settings.id) : undefined;
-	// gespeicherte Wahl zeigen, auch wenn das Soundboard gerade aus ist oder sie gelöscht wurde
+	// gespeicherte Wahl zeigen, auch wenn Decoy gerade aus ist oder sie gelöscht wurde
 	if (cur !== undefined && !items.some((x) => x.v === cur)) {
 		const label = k === 'voice' ? settings.name : k === 'song' ? settings.title : settings.name;
 		items.unshift({ v: cur, t: (label || 'Gespeicherte Wahl') + (board ? ' (nicht mehr vorhanden)' : '') });
 	}
-	if (cur === undefined) items.unshift({ v: '', t: items.length ? 'Bitte wählen …' : 'Noch nichts im Soundboard' });
+	if (cur === undefined) items.unshift({ v: '', t: items.length ? 'Bitte wählen …' : 'Noch nichts in Decoy' });
 	for (const x of items) { const o = document.createElement('option'); o.value = x.v; o.textContent = x.t; sel.append(o); }
 	sel.value = cur === undefined ? '' : cur;
 }
@@ -89,6 +98,7 @@ $('pick').addEventListener('change', (e) => {
 	save(); fill();
 });
 $('mode').addEventListener('change', (e) => { settings.mode = e.target.value; save(); });
+$('again').addEventListener('change', (e) => { settings.again = e.target.value; save(); });
 $('showName').addEventListener('change', (e) => { settings.showName = e.target.checked; save(); });
 
 window.connectElgatoStreamDeckSocket = (port, id, registerEvent, info, actionInfo) => {

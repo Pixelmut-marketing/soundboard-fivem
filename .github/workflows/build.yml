@@ -26,7 +26,7 @@ jobs:
           $env:SOUNDBOARD_NO_AUDIO = "1"; $env:SOUNDBOARD_DIR = "$env:RUNNER_TEMP\sb"
           foreach ($mode in "versteckt", "sichtbar") {
             if ($mode -eq "versteckt") { $env:SOUNDBOARD_HIDDEN = "1" } else { Remove-Item Env:SOUNDBOARD_HIDDEN }
-            $p = Start-Process target\release\soundboard.exe -PassThru
+            $p = Start-Process target\release\Decoy.exe -PassThru
             Start-Sleep 6; $p.Refresh()
             if ($p.HasExited) { throw "Programm beendet sich: $($p.ExitCode)" }
             $c = $p.TotalProcessorTime.TotalMilliseconds; Start-Sleep 20; $p.Refresh()
@@ -36,9 +36,9 @@ jobs:
       - name: Stream-Deck-Plugin
         shell: pwsh
         run: |
-          tar -a -c -f target\release\Soundboard.zip -C streamdeck de.pixelmut.soundboard.sdPlugin
-          Move-Item -Force target\release\Soundboard.zip target\release\Soundboard.streamDeckPlugin
-          tar -t -f target\release\Soundboard.streamDeckPlugin
+          tar -a -c -f target\release\Decoy.zip -C streamdeck de.pixelmut.soundboard.sdPlugin
+          Move-Item -Force target\release\Decoy.zip target\release\Decoy.streamDeckPlugin
+          tar -t -f target\release\Decoy.streamDeckPlugin
       - name: Installer
         shell: pwsh
         run: |
@@ -54,9 +54,9 @@ jobs:
           cargo build -p soundboard --release --features shot --target-dir target-shot
           New-Item -ItemType Directory -Force shots | Out-Null
           $env:SOUNDBOARD_NO_AUDIO = "1"; $env:SOUNDBOARD_DIR = "$env:RUNNER_TEMP\sb2"; $env:SHOT = "shots"
-          $p = Start-Process target-shot\release\soundboard.exe -PassThru; if (-not $p.WaitForExit(60000)) { Stop-Process $p }
+          $p = Start-Process target-shot\release\Decoy.exe -PassThru; if (-not $p.WaitForExit(60000)) { Stop-Process $p }
       - uses: actions/upload-artifact@v4
-        with: { name: Soundboard-Setup, path: dist/*.exe, if-no-files-found: error }
+        with: { name: Decoy-Setup, path: dist/*.exe, if-no-files-found: error }
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: Bildschirmfotos, path: shots, if-no-files-found: ignore }

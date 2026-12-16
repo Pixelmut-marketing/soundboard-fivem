@@ -5,7 +5,7 @@ fn main() {
     let is = |k: &str, v: &str| std::env::var(k).as_deref() == Ok(v);
     if is("CARGO_CFG_TARGET_OS", "windows") && (cfg!(windows) || is("CARGO_CFG_TARGET_ENV", "gnu")) {
         let mut r = winresource::WindowsResource::new();
-        r.set_icon("assets/icon.ico").set("ProductName", "Soundboard").set("FileDescription", "Soundboard");
+        r.set_icon("assets/icon.ico").set("ProductName", "Decoy").set("FileDescription", "Decoy");
         r.compile().expect("Programmsymbol");
     }
 }

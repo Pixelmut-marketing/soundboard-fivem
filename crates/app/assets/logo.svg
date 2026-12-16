@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>Decoy</title>
+  <rect width="512" height="512" rx="96" fill="#151614"/>
+  <rect x="92" y="129" width="176" height="63" fill="#ECE8DF"/>
+  <rect x="92" y="232" width="328" height="64" fill="#F0A35E"/>
+  <rect x="92" y="336" width="256" height="63" fill="#ECE8DF"/>
+</svg>

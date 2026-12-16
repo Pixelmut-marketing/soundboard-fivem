@@ -166,8 +166,9 @@ fn krimi_laesst_die_echte_stimme_nie_durch() {
 
 #[test]
 fn presets_sind_sauber() {
-    // Alle Presets: endlich, hörbar, nicht übersteuert, still bei Stille
-    let x = vowel(130.0, 3.0);
+    // Alle Presets: endlich, hörbar, nicht übersteuert, still bei Stille (gemessen, wenn Pegelautomatik
+    // und Verdichtung eingeschwungen sind)
+    let x = vowel(130.0, 5.0);
     for (n, p) in [("klar", VoiceParams::CLEAN), ("krimi", VoiceParams::CRIME), ("heller", VoiceParams::BRIGHT), ("dunkler", VoiceParams::DARK),
                    ("megafon", VoiceParams::MEGAPHONE), ("funk", VoiceParams::RADIO), ("heli", VoiceParams::HELI)] {
         let mut lev = Leveler::new(TARGET_LUFS);
@@ -176,9 +177,9 @@ fn presets_sind_sauber() {
         let y: Vec<f32> = x.iter().map(|v| { let v = lev.run(*v, true); c.run(v, true) }).collect();
         assert!(y.iter().all(|v| v.is_finite()));
         let mut l = Loudness::new();
-        for v in &y[96_000..] { l.push(*v, *v); }
+        for v in &y[144_000..] { l.push(*v, *v); }
         let lu = l.integrated();
-        let pk = y[96_000..].iter().fold(0f32, |m, v| m.max(v.abs()));
+        let pk = y[144_000..].iter().fold(0f32, |m, v| m.max(v.abs()));
         println!("{n:8} {lu:6.1} LUFS, Spitze {pk:.2}");
         assert!((-26.0..-10.0).contains(&lu), "{n}: {lu} LUFS");
         let mut t = Vec::new();
@@ -782,4 +783,214 @@ fn fluestern_kommt_durch_den_filter_tippen_nicht() {
     for (i, v) in x.iter().enumerate() { d.run(*v); if i % 480 == 0 && d.is_open() { open += 1 } }
     println!("Tippen: Tor offen bei {open} von {} Blöcken", len / 480);
     assert!(open * 50 < len / 480, "Tippen öffnet das Tor: {open}");
+}
+
+/// Schlag auf die Tischplatte: kurzer Anstoß, dann klingen die Eigenschwingungen von Tisch und Ständer ab
+fn desk_hit(out: &mut [f32], at: usize, amp: f32, seed: &mut u32) {
+    let mut rnd = || { *seed ^= *seed << 13; *seed ^= *seed >> 17; *seed ^= *seed << 5; *seed as i32 as f32 / 2.147e9 };
+    for (f, tau, g) in [(105.0, 0.05, 1.0), (185.0, 0.035, 0.8), (330.0, 0.02, 0.6), (690.0, 0.01, 0.35), (1400.0, 0.004, 0.25f32)] {
+        let f = f * (1.0 + 0.04 * rnd());
+        let ph = rnd() * 3.14;
+        for i in 0..(tau * 6.0 * FS) as usize {
+            if at + i >= out.len() { break }
+            let t = i as f32 / FS;
+            out[at + i] += amp * g * (i as f32 / 24.0).min(1.0) * (-t / tau).exp() * (TAU * f * t + ph).sin();
+        }
+    }
+    let mut hp = biquad::Biquad::highpass(FS, 2500.0);
+    for i in 0..96 { if at + i < out.len() { out[at + i] += amp * 0.6 * hp.run(rnd()) * (-(i as f32) / 20.0).exp(); } }
+}
+
+/// Nur die eigene Stimme: Klopfen und Trommeln auf dem Tisch, Herunterfallendes und jemand, der weiter weg
+/// spricht, kommen nicht durch; leiser gesprochen kommt durch, und ohne zusätzliche Wartezeit.
+#[test]
+fn nur_die_eigene_stimme_kommt_durch() {
+    use engine::denoise::{Denoiser, LATENCY};
+    let mut seed = 77u32;
+    let mut room = 5u32;
+    let mut noise = move || { room ^= room << 13; room ^= room >> 17; room ^= room << 5; room as i32 as f32 / 2.147e9 * 0.0012 };
+    // Gate über ein Signal laufen lassen, Anteil offener Blöcke wo `want` gilt (am Ausgang ausgerichtet)
+    let mut d = Denoiser::new();
+    let mut feed = |x: &[f32], d: &mut Denoiser| -> (Vec<f32>, Vec<bool>) {
+        let mut y = Vec::with_capacity(x.len()); let mut o = Vec::with_capacity(x.len());
+        for v in x { y.push(d.run(v + noise())); o.push(d.is_open()); }
+        (y, o)
+    };
+    let share = |o: &[bool], on: &dyn Fn(usize) -> bool| {
+        let idx: Vec<usize> = (LATENCY..o.len()).step_by(240).filter(|&i| on(i - LATENCY)).collect();
+        idx.iter().filter(|&&i| o[i]).count() as f32 / idx.len().max(1) as f32
+    };
+    // eigene Stimme lernen
+    let me = talk(110.0, 4.0);
+    let (_, o) = feed(&me, &mut d);
+    let syl = |s: &[f32], i: usize| s[i.saturating_sub(240)..(i + 240).min(s.len())].iter().any(|v| v.abs() > 0.01);
+    let open_me = share(&o, &|i| i > 48_000 && syl(&me, i));
+    println!("eigene Stimme: offen {:.0} %", open_me * 100.0);
+    assert!(open_me > 0.85, "eigene Stimme verschluckt: {open_me}");
+    // eine Sekunde Ruhe, dann Trommeln und Fallenlassen
+    let len = 6 * 48_000;
+    let mut knocks = vec![0f32; len];
+    let mut t = 48_000;
+    while t < len - 30_000 {
+        for _ in 0..4 { desk_hit(&mut knocks, t, 0.05 + 0.08 * (seed % 100) as f32 / 100.0, &mut seed); t += 3500 + (seed % 2000) as usize; }
+        t += 10_000 + (seed % 20_000) as usize;
+    }
+    desk_hit(&mut knocks, len - 25_000, 0.35, &mut seed);
+    let (y, o) = feed(&knocks, &mut d);
+    let left = db(energy(&y[48_000..]), energy(&knocks[48_000..]));
+    let opened = share(&o, &|i| i > 48_000);
+    println!("Tisch: {left:.1} dB, offen {:.1} %", opened * 100.0);
+    assert!(left < -40.0 && opened < 0.02, "Schläge auf den Tisch kommen durch: {left:.1} dB, offen {opened}");
+    // jemand redet weiter weg (28 dB leiser)
+    let far: Vec<f32> = talk(190.0, 3.0).iter().map(|v| v * 0.04).collect();
+    let (_, o) = feed(&far, &mut d);
+    let opened = share(&o, &|i| i > 24_000 && syl(&far, i));
+    println!("andere Stimme weiter weg: offen {:.0} %", opened * 100.0);
+    assert!(opened < 0.05, "andere Stimme kommt durch: {opened}");
+    // selbst leiser gesprochen (12 dB) kommt durch
+    let quiet: Vec<f32> = talk(110.0, 3.0).iter().map(|v| v * 0.25).collect();
+    let (_, o) = feed(&quiet, &mut d);
+    let opened = share(&o, &|i| i > 24_000 && syl(&quiet, i));
+    println!("leiser gesprochen: offen {:.0} %", opened * 100.0);
+    assert!(opened > 0.85, "leises Sprechen verschluckt: {opened}");
+}
+
+/// Musik für den Sprachkanal: gleich laut wie vorher, beim Reden macht sie in den Mitten deutlich Platz,
+/// Bass läuft spürbar weiter, danach kommt sie zurück; was nur in der Stereobreite steckt, geht in Mono nicht verloren.
+#[test]
+fn musik_macht_der_stimme_platz() {
+    use engine::{broadcast::{Fold, MusicTx}, loudness::KWeight};
+    let x = music(16.0, 3);
+    let (mut fold, mut tx) = (Fold::new(), MusicTx::new());
+    let talk = |i: usize| (10 * 48_000..13 * 48_000).contains(&i);
+    let mut y = Vec::with_capacity(x.len());
+    let mut plain = Vec::with_capacity(x.len());
+    for (i, v) in x.iter().enumerate() {
+        plain.push((v[0] + v[1]) * 0.5);
+        y.push(tx.run(fold.run(v[0], v[1]), talk(i)));
+    }
+    assert!(y.iter().all(|v| v.is_finite() && v.abs() < 1.0));
+    let loud = |x: &[f32]| { let mut k = KWeight::new(); 10.0 * (x.iter().map(|v| { let w = k.run(*v); w * w }).sum::<f32>() / x.len() as f32).log10() };
+    let s = |a: f32, b: f32| (a * 48_000.0) as usize..(b * 48_000.0) as usize;
+    let same = loud(&y[s(6.0, 9.5)]) - loud(&plain[s(6.0, 9.5)]);
+    println!("Lautheit gegenüber vorher: {same:+.1} dB");
+    assert!(same.abs() < 1.5, "Bearbeitung verstellt die Lautstärke: {same:+.1} dB");
+    let band = |x: &[f32], lo: f32, hi: f32| {
+        let mut f = [biquad::Biquad::highpass(FS, lo), biquad::Biquad::highpass(FS, lo), biquad::Biquad::lowpass(FS, hi), biquad::Biquad::lowpass(FS, hi)];
+        x.iter().map(|v| f.iter_mut().fold(*v, |y, b| b.run(y))).collect::<Vec<f32>>()
+    };
+    let (mid, low) = (band(&y, 300.0, 3400.0), band(&y, 40.0, 180.0));
+    let mid_down = db(energy(&mid[s(10.5, 12.5)]) / 2.0, energy(&mid[s(7.5, 9.5)]) / 2.0);
+    let low_down = db(energy(&low[s(10.5, 12.5)]) / 2.0, energy(&low[s(7.5, 9.5)]) / 2.0);
+    let back = db(energy(&mid[s(14.5, 16.0)]) / 1.5, energy(&mid[s(7.5, 9.5)]) / 2.0);
+    println!("beim Reden: Mitten {mid_down:.1} dB, Bass {low_down:.1} dB; danach {back:+.1} dB");
+    assert!(mid_down < -8.0, "Musik macht der Stimme zu wenig Platz: {mid_down:.1} dB");
+    assert!(low_down > -7.0, "Bass verschwindet beim Reden: {low_down:.1} dB");
+    assert!(back.abs() < 1.5, "Musik kommt nach dem Reden nicht zurück: {back:+.1} dB");
+    // nur Breite (links = -rechts): (L+R)/2 wäre still
+    let mut fold = Fold::new();
+    let side: Vec<f32> = x.iter().map(|v| (v[0] - v[1]) * 0.5).collect();
+    let kept: Vec<f32> = side.iter().map(|v| fold.run(*v, -*v)).collect();
+    let k = db(energy(&kept[48_000..]), energy(&band(&side, 150.0, 20_000.0)[48_000..]));
+    println!("Stereobreite in Mono: {k:.1} dB");
+    assert!(k > -8.0, "Stereobreite geht verloren: {k:.1} dB");
+}
+
+/// Jeder Regler der Feinabstimmung verändert jede Stimme hörbar: ganz links gegen ganz rechts mindestens
+/// 3 dB in einem Terzband (beim Sprechen oder in den Pausen). Früher ging z. B. der Brustton beim Krimi im
+/// Telefonfilter unter, und die Verdichtung erreichte gefilterte Stimmen gar nicht.
+#[test]
+fn jeder_regler_wirkt() {
+    use engine::fx::{VoiceChain, VoiceParams};
+    let x = talk(115.0, 4.0);
+    let mut on = vec![false; x.len()];
+    let mut hold = 0;
+    for (i, v) in x.iter().enumerate() { if v.abs() > 0.01 { hold = 4800 } if hold > 0 { hold -= 1; on[i] = true } }
+    let bands = |y: &[f32]| -> Vec<f32> {
+        let mut out = Vec::new();
+        let mut f = 100.0f32;
+        while f < 10_500.0 {
+            for talk in [true, false] {
+                let mut b = [biquad::Biquad::bandpass(FS, f, 4.3), biquad::Biquad::bandpass(FS, f, 4.3)];
+                let e: f64 = y.iter().zip(&on).map(|(v, o)| { let a = b[0].run(*v); let a = b[1].run(a); if *o == talk { (a as f64).powi(2) } else { 0.0 } }).sum();
+                out.push((10.0 * (e + 1e-12).log10()) as f32);
+            }
+            f *= 2f32.powf(1.0 / 3.0);
+        }
+        out
+    };
+    type Set = fn(&mut VoiceParams, f32);
+    let sliders: [(&str, f32, f32, Set); 15] = [
+        ("Tonhöhe", -12.0, 12.0, |p, v| p.pitch = v), ("Klangfarbe", -8.0, 8.0, |p, v| p.formant = v),
+        ("Brustton", 0.0, 1.0, |p, v| p.body = v), ("Lautstärke", -12.0, 12.0, |p, v| p.gain_db = v),
+        ("Tiefen abschneiden", 0.0, 1500.0, |p, v| p.low_cut = v), ("Höhen abschneiden", 1200.0, 0.0, |p, v| p.high_cut = v),
+        ("Verzerrung", 0.0, 1.0, |p, v| p.drive = v), ("Mitten betonen", 0.0, 1.0, |p, v| p.presence = v),
+        ("Stimmverzerrer", 0.0, 1.0, |p, v| p.device = v), ("Hall im Freien", 0.0, 1.0, |p, v| p.space = v),
+        ("Verdichtung", 0.0, 1.0, |p, v| p.compress = v), ("Rauschen", 0.0, 1.0, |p, v| p.noise = v),
+        ("Funkklick", 0.0, 1.0, |p, v| p.squelch = v), ("Rotor", 0.0, 1.0, |p, v| p.rotor = v),
+        ("Trichter", 0.0, 1.0, |p, v| p.horn = v),
+    ];
+    let mut weak = Vec::new();
+    for (name, base) in [("Krimi", VoiceParams::CRIME), ("Heller", VoiceParams::BRIGHT), ("Dunkler", VoiceParams::DARK),
+                         ("Megafon", VoiceParams::MEGAPHONE), ("Funkgerät", VoiceParams::RADIO), ("Helikopter", VoiceParams::HELI)] {
+        for (label, lo, hi, set) in sliders {
+            if label == "Verdichtung" { continue }
+            let b: Vec<Vec<f32>> = [lo, hi].iter().map(|v| {
+                let mut p = base; set(&mut p, *v);
+                let mut c = VoiceChain::new(); c.restart(p);
+                bands(&x.iter().zip(&on).map(|(v, o)| c.run(*v, *o)).collect::<Vec<f32>>())
+            }).collect();
+            let top = b[0].iter().chain(&b[1]).cloned().fold(-200.0, f32::max);
+            let d = b[0].iter().zip(&b[1]).filter(|(a, c)| a.max(**c) > top - 60.0).map(|(a, c)| (a - c).abs()).fold(0.0, f32::max);
+            if d < 3.0 { weak.push(format!("{name}/{label}: {d:.1} dB")) }
+        }
+        // Verdichtung ändert nicht den Klang, sondern bringt laute und leise Silben näher zusammen
+        // (jede zweite Silbe 12 dB leiser)
+        let y = |c: f32| { let mut ch = VoiceChain::new(); ch.restart(VoiceParams { compress: c, ..base });
+            x.iter().enumerate().map(|(i, v)| ch.run(if (i as f32 / FS * 3.3) as usize % 2 == 1 { v * 0.25 } else { *v }, on[i])).collect::<Vec<f32>>() };
+        let gap = |y: &[f32]| { let (mut e, mut n) = ([0f64; 2], [0usize; 2]);
+            for i in 48_000..y.len() { if on[i] { let k = (i as f32 / FS * 3.3) as usize % 2; e[k] += (y[i] as f64).powi(2); n[k] += 1 } }
+            10.0 * ((e[0] / n[0] as f64) / (e[1] / n[1] as f64)).log10() };
+        let (g0, g1) = (gap(&y(0.0)), gap(&y(1.0)));
+        if g0 - g1 < 3.0 { weak.push(format!("{name}/Verdichtung: Abstand laut/leise {g0:.1} → {g1:.1} dB")) }
+    }
+    assert!(weak.is_empty(), "Regler ohne hörbare Wirkung: {weak:?}");
+}
+
+/// Einen laufenden Sound vorzeitig beenden: Er verstummt binnen 20 ms ohne Knacken, ein anderer
+/// gleichzeitig laufender Sound spielt ungestört weiter.
+#[test]
+fn sound_vorzeitig_stoppen() {
+    let mk = |name: &str, f: f64| {
+        let (src, dst) = (tmp(&format!("{name}.wav")), tmp(&format!("{name}.sbc")));
+        let d: Vec<f32> = (0..48_000 * 3).flat_map(|i| { let v = 0.2 * (std::f64::consts::TAU * f * i as f64 / 48_000.0).sin() as f32; [v, v] }).collect();
+        write_wav(&src, 48_000, 2, &d);
+        decode::import(&src, &dst).unwrap();
+        dst
+    };
+    let (a, b) = (mk("stopp_a", 440.0), mk("stopp_b", 1000.0));
+    let (mut m, mut h) = mixer();
+    let _ = h.cmd.push(Cmd::Settings(Settings { gate: false, auto_level: false, ..Default::default() }));
+    let st = Streamer::start();
+    let va = st.open(1, &a, None, 0, 1.0, 0.0).unwrap();
+    let ida = va.id;
+    let _ = h.cmd.push(Cmd::PlaySound(va));
+    let _ = h.cmd.push(Cmd::PlaySound(st.open(2, &b, None, 0, 1.0, 0.0).unwrap()));
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    let mut out = Vec::new();
+    let stop_at = 48_000 / 2;
+    for k in 0..(48_000 / 240) {
+        if k * 240 == stop_at { let _ = h.cmd.push(Cmd::StopSound(ida)); }
+        let (mut o, mut mo) = ([0f32; 240], [[0f32; 2]; 240]);
+        m.render(&[0.0; 240], &mut o, &mut mo);
+        out.extend(o);
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+    let before = (tone(&out[12_000..stop_at], 440.0), tone(&out[12_000..stop_at], 1000.0));
+    let after = (tone(&out[stop_at + 960..], 440.0), tone(&out[stop_at + 960..], 1000.0));
+    println!("440 Hz: {:.3} → {:.4}, 1 kHz: {:.3} → {:.3}", before.0, after.0, before.1, after.1);
+    assert!(after.0 < before.0 * 0.01, "gestoppter Sound läuft weiter");
+    assert!((after.1 / before.1 - 1.0).abs() < 0.05, "anderer Sound wurde mit gestoppt");
+    let w = &out[stop_at - 480..stop_at + 1500];
+    assert!(click(w) < click(&out[12_000..stop_at]) * 1.2, "Knacken beim Stoppen");
 }

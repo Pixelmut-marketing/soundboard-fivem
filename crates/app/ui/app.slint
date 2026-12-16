@@ -10,7 +10,7 @@ export struct Edit { id: int, name: string, page: string, key: string, db: float
 export struct Voice { index: int, kind: int, name: string, note: string, key: string, builtin: bool, pitch: float, formant: float, low: float, high: float, drive: float, presence: float,
     noise: float, squelch: float, rotor: float, compress: float, gain: float, body: float, horn: float, space: float, device: float }
 export struct Mix { mic: float, music: float, sounds: float, monitor: float, reverb: float, size: float, self-listen: bool, echo: bool, gate: bool, auto: bool, duck: bool, light: bool, tray: bool }
-export struct Setup { cable: string, mic: string, head: string, problem: string, sync: string, sync-ok: bool, measured: bool, tools: bool, recording: bool, calibrating: bool, has-rec: bool, key-stop: string, key-mute: string, key-music: string, deck: bool }
+export struct Setup { cable: string, mic: string, head: string, problem: string, sync: string, sync-ok: bool, measured: bool, tools: bool, recording: bool, calibrating: bool, has-rec: bool, key-stop: string, key-mute: string, key-music: string, deck: bool, deck-old: bool }
 
 // Kleine Überschrift einer Spalte, gesperrt gesetzt
 component Cap inherits Txt {
@@ -36,6 +36,7 @@ component Pad inherits Rectangle {
     in property <SoundItem> s;
     in property <bool> selected;
     callback play;
+    callback stop;
     callback edit;
     border-radius: 10px;
     border-width: 1px;
@@ -48,12 +49,15 @@ component Pad inherits Rectangle {
         clicked => { root.play(); }
         pointer-event(e) => { if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) { root.edit(); } }
     }
+    // Runder Knopf: spielt ab, läuft der Sound, stoppt er ihn. Ein Klick auf die übrige Kachel startet neu.
     Rectangle {
         x: 12px; y: 12px; width: 36px; height: 36px; border-radius: 18px;
-        background: root.s.playing || ta.has-hover ? T.accent : transparent;
+        background: bt.has-hover && root.s.playing ? T.accent.darker(0.25) : root.s.playing || ta.has-hover || bt.has-hover ? T.accent : transparent;
         border-width: 1.5px;
         border-color: T.accent;
-        Ico { x: (parent.width - self.width) / 2 + (root.s.playing ? 0px : 1px); y: (parent.height - self.height) / 2; kind: root.s.playing ? "stop" : "play"; tint: root.s.playing || ta.has-hover ? T.on-accent : T.accent; }
+        Ico { x: (parent.width - self.width) / 2 + (root.s.playing ? 0px : 1px); y: (parent.height - self.height) / 2; kind: root.s.playing ? "stop" : "play"; tint: root.s.playing || ta.has-hover || bt.has-hover ? T.on-accent : T.accent; }
+        bt := TouchArea { x: -4px; y: -4px; width: parent.width + 8px; height: parent.height + 8px; mouse-cursor: pointer;
+            clicked => { if root.s.playing { root.stop(); } else { root.play(); } } }
     }
     Rectangle {
         x: parent.width - 40px; y: 8px; width: 32px; height: 28px; border-radius: 6px;
@@ -71,22 +75,6 @@ component Pad inherits Rectangle {
         x: 12px; y: parent.height - 7px; width: parent.width - 24px; height: 3px; border-radius: 1.5px; background: T.line;
         Rectangle { x: 0; width: parent.width * root.s.progress; border-radius: 1.5px; background: T.accent; }
     }
-}
-
-component AddPad inherits Rectangle {
-    callback clicked;
-    border-radius: 10px;
-    border-width: 1px;
-    border-color: a.has-hover ? T.accent : T.line;
-    background: a.has-hover ? T.raised : transparent;
-    VerticalLayout {
-        alignment: center; spacing: 8px;
-        HorizontalLayout { alignment: center;
-            Rectangle { width: 36px; height: 36px; border-radius: 18px; background: a.has-hover ? T.accent : T.hover;
-                Ico { x: 11px; y: 11px; kind: "plus"; tint: a.has-hover ? T.on-accent : T.text; } } }
-        Txt { text: "Sound hinzufügen"; horizontal-alignment: center; color: a.has-hover ? T.text : T.dim; font-size: 13px; }
-    }
-    a := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
 
 // Stimme zum Anklicken. Doppelklick öffnet die Feinabstimmung.
@@ -190,7 +178,7 @@ component Step inherits VerticalLayout {
 }
 
 export component AppWindow inherits Window {
-    title: "Soundboard";
+    title: "Decoy";
     icon: @image-url("../assets/icon.png");
     min-width: 1000px;
     min-height: 620px;
@@ -239,6 +227,7 @@ export component AppWindow inherits Window {
     in-out property <bool> tuning;
 
     callback play(int);
+    callback stop-sound(int);
     callback preview(int);
     callback select-sound(int);
     callback rename-sound(int, string);
@@ -388,7 +377,7 @@ export component AppWindow inherits Window {
                 }
                 Txt { height: 22px; font-size: 13px; color: T.dim;
                     text: root.sound-total == 0 ? "Lege eigene Sounds ab (MP3, WAV und mehr). Jeder bekommt einen Abspielknopf."
-                        : "Klick spielt ab. Rechtsklick oder ••• zum Ändern."; }
+                        : "Klick spielt ab, ■ stoppt. Rechtsklick oder ••• zum Ändern."; }
                 if root.pages.length > 1: HorizontalLayout {
                     height: 48px; spacing: 6px; alignment: start;
                     for pg in root.pages: VerticalLayout { alignment: center; Tab { text: pg; on: root.page == pg; clicked => { root.select-page(pg); } } }
@@ -402,19 +391,15 @@ export component AppWindow inherits Window {
                         property <length> th: 108px;
                         property <int> cols: max(2, floor((self.width + self.gap) / (164px + self.gap)));
                         property <length> tw: (self.width - (self.cols - 1) * self.gap) / self.cols;
-                        content-height: ceil((root.sounds.length + 1) / self.cols) * (self.th + self.gap) + 10px;
+                        content-height: ceil(root.sounds.length / self.cols) * (self.th + self.gap) + 10px;
                         for s[i] in root.sounds: Pad {
                             x: mod(i, grid.cols) * (grid.tw + grid.gap); y: floor(i / grid.cols) * (grid.th + grid.gap);
                             width: grid.tw; height: grid.th;
                             s: s;
                             selected: root.editing && root.edit.id == s.id;
                             play => { root.play(s.id); }
+                            stop => { root.stop-sound(s.id); }
                             edit => { root.select-sound(s.id); root.editing = true; }
-                        }
-                        AddPad {
-                            x: mod(root.sounds.length, grid.cols) * (grid.tw + grid.gap); y: floor(root.sounds.length / grid.cols) * (grid.th + grid.gap);
-                            width: grid.tw; height: grid.th;
-                            clicked => { root.import-sounds(); }
                         }
                     }
                 }
@@ -458,7 +443,7 @@ export component AppWindow inherits Window {
                     Txt { font-size: 12px; wrap: word-wrap; overflow: clip; vertical-alignment: top; min-height: 18px;
                         color: root.linking || root.installing ? T.accent : T.dim;
                         text: root.link-note != "" ? root.link-note
-                            : !root.setup.tools ? "Für Links braucht das Soundboard einmalig yt-dlp und QuickJS von GitHub, zusammen rund 26 MB."
+                            : !root.setup.tools ? "Für Links braucht Decoy einmalig yt-dlp und QuickJS von GitHub, zusammen rund 26 MB."
                             : "Der Titel wird erst ganz geladen und läuft dann ohne Stocken."; }
                     if !root.setup.tools && !root.installing: HorizontalLayout { alignment: start;
                         Btn { framed: true; text: "Link-Komponente laden"; clicked => { root.action("tools"); } } }
@@ -524,7 +509,9 @@ export component AppWindow inherits Window {
                 Rectangle { height: 8px; }
                 Fader { label: "Lautstärke der Musik"; lo: -30; hi: 12; def: -2; unit: " dB"; sign: true; zero: "0 dB"; value: root.mix.music; level: root.lv-music; moved(v) => { root.level("music", v); } }
                 Fader { label: "Hall auf deiner Stimme"; step: 0.01; scale: 100; unit: " %"; zero: "aus"; value: root.mix.reverb; moved(v) => { root.level("reverb", v); } }
-                Switch { text: "Musik leiser, wenn ich spreche"; on: root.mix.duck; toggled => { root.toggle("duck"); } }
+                Switch { text: "Musik macht Platz, wenn ich spreche"; on: root.mix.duck; toggled => { root.toggle("duck"); } }
+                Txt { width: 100%; color: T.faint; font-size: 12px; wrap: word-wrap;
+                    text: "In FiveM einmal in die Konsole (F8): setvoiceintent music. Sonst filtert FiveM die Musik weg."; }
             }
         }
     }
@@ -584,7 +571,8 @@ export component AppWindow inherits Window {
                         Fader { label: "Höhen abschneiden"; lo: 1200; hi: 12000; def: 12000; step: 100; unit: " Hz"; full: "aus"; value: root.voice.high; moved(v) => { root.param("high", v); } }
                         Head { text: "Raum"; }
                         Fader { label: "Hall"; step: 0.01; scale: 100; unit: " %"; zero: "aus"; value: root.mix.reverb; moved(v) => { root.level("reverb", v); } }
-                        Fader { label: "Raumgröße"; step: 0.01; scale: 100; unit: " %"; def: 0.5; value: root.mix.size; moved(v) => { root.level("size", v); } }
+                        // Raumgröße wirkt nur, wenn Hall an ist
+                        if root.mix.reverb > 0: Fader { label: "Raumgröße"; step: 0.01; scale: 100; unit: " %"; def: 0.5; value: root.mix.size; moved(v) => { root.level("size", v); } }
                     }
                     VerticalLayout {
                         horizontal-stretch: 1; spacing: 2px; alignment: start;
@@ -630,7 +618,7 @@ export component AppWindow inherits Window {
                 Rectangle { height: 18px; }
                 Step {
                     n: 1; title: "Virtuelles Mikrofon"; state: root.setup.cable != "" ? "verbunden" : "fehlt noch"; ok: root.setup.cable != "";
-                    info: "Das Soundboard spielt in VB-CABLE, FiveM nimmt von dort auf. VB-CABLE ist Donationware von VB-Audio, www.vb-cable.com. Wenn es dir hilft, freut sich VB-Audio über eine Spende. Nach der Installation den PC neu starten.";
+                    info: "Decoy spielt in VB-CABLE, FiveM nimmt von dort auf. VB-CABLE ist Donationware von VB-Audio, www.vb-cable.com. Wenn es dir hilft, freut sich VB-Audio über eine Spende. Nach der Installation den PC neu starten.";
                     HorizontalLayout { alignment: start; spacing: 8px;
                         Btn { framed: true; text: "www.vb-cable.com öffnen"; primary: root.setup.cable == ""; clicked => { root.action("vbcable"); } }
                         Btn { framed: true; text: "Erneut prüfen"; clicked => { root.action("refresh"); } } }
@@ -671,12 +659,12 @@ export component AppWindow inherits Window {
                 }
                 Step {
                     n: 7; title: "Im Spiel";
-                    info: "Wähle in FiveM als Mikrofon „CABLE Output“. Für Karaoke gibst du bei Servern mit pma-voice in der Konsole (F8) „setvoiceintent music“ ein, sofern der Server das erlaubt. Halte wie gewohnt die Sprechtaste.";
+                    info: "Wähle in FiveM als Mikrofon „CABLE Output“. Für Musik gibst du bei Servern mit pma-voice in der Konsole (F8) „setvoiceintent music“ ein, sofern der Server das erlaubt. Sonst hält FiveM die Musik für Störgeräusch und filtert sie weg. Deine Stimme bleibt trotzdem sauber, das übernimmt Decoy. Halte wie gewohnt die Sprechtaste.";
                 }
                 Step {
-                    n: 8; title: "Stream Deck"; state: root.setup.deck ? "installiert" : ""; ok: root.setup.deck;
-                    info: "Steuere Sounds, Stimmen und Musik über dein Elgato Stream Deck (Stream-Deck-App ab Version 7.1). Ein Klick installiert das Plugin „Soundboard“. Danach ziehst du in der Stream-Deck-App eine Aktion aus der Gruppe „Soundboard“ auf eine Taste und wählst Sound, Stimme oder Song aus. Das Soundboard muss dabei laufen.";
-                    HorizontalLayout { alignment: start; Btn { framed: true; text: root.setup.deck ? "Erneut installieren" : "Plugin installieren"; primary: !root.setup.deck; clicked => { root.action("streamdeck"); } } }
+                    n: 8; title: "Stream Deck"; state: root.setup.deck-old ? "Update da" : root.setup.deck ? "installiert" : ""; ok: root.setup.deck && !root.setup.deck-old;
+                    info: "Steuere Sounds, Stimmen und Musik über dein Elgato Stream Deck (Stream-Deck-App ab Version 7.1). Ein Klick installiert das Plugin „Decoy“. Danach ziehst du in der Stream-Deck-App eine Aktion aus der Gruppe „Decoy“ auf eine Taste und wählst Sound, Stimme oder Song aus. Decoy muss dabei laufen.";
+                    HorizontalLayout { alignment: start; Btn { framed: true; text: root.setup.deck-old ? "Plugin aktualisieren" : root.setup.deck ? "Erneut installieren" : "Plugin installieren"; primary: !root.setup.deck || root.setup.deck-old; clicked => { root.action("streamdeck"); } } }
                 }
                 Step {
                     n: 9; title: "Tasten und Verhalten";
@@ -698,7 +686,7 @@ export component Tray inherits SystemTrayIcon {
     callback open;
     callback quit;
     icon: pic;
-    tooltip: "Soundboard";
+    tooltip: "Decoy";
     clicked => { root.open(); }
     Menu {
         MenuItem { title: "Öffnen"; activated => { root.open(); } }

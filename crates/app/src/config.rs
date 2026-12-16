@@ -63,12 +63,12 @@ pub struct Config {
 /// 2: Stimmen neu abgestimmt, Links ohne Übersteuern eingelesen
 /// 3: Takt-Ausgleich läuft automatisch, eine Messung ist nur noch Feinkorrektur
 /// 4: Megafon wieder wie in 0.1.1, dazu Hall im Freien; Klar ist „Ohne Effekt“ und hat keine eigenen Einstellungen mehr
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 impl Default for Config {
     fn default() -> Self {
         let s = Settings::default();
         Self { mic: None, headphones: None, cable: None, mic_db: s.mic_db, music_db: s.music_db, sounds_db: s.sounds_db, monitor_db: s.monitor_db,
-            self_listen: false, echo: true, gate: true, auto_level: true, reverb: 0.0, reverb_size: 0.5, duck: false, sync: None,
+            self_listen: false, echo: true, gate: true, auto_level: true, reverb: 0.0, reverb_size: 0.5, duck: true, sync: None,
             sounds: vec![], songs: vec![], presets: Preset::builtins(),
             key_stop: None, key_mute: None, key_music: None, preset: 0, light: false, setup_done: false, close_to_tray: true, next_id: 1, version: VERSION }
     }
@@ -95,6 +95,21 @@ impl Config {
             let fresh = Preset::builtins();
             for x in self.presets.iter_mut().filter(|x| matches!(x.builtin, Some(0) | Some(1) | Some(4))) {
                 if let Some(n) = x.builtin.and_then(|b| fresh.get(b as usize)) { *x = Preset { key: x.key, ..n.clone() } }
+            }
+        }
+        // Musik macht jetzt in den Mitten Platz statt nur leiser zu werden; das soll gleich an sein
+        if self.version < 5 {
+            self.duck = true;
+            // Brustton und Verdichtung wirken jetzt bei jedem Effekt; die mitgelieferten Werte sind so umgerechnet,
+            // dass die Effekte gleich klingen. Nur unverstellte Werte werden ersetzt, eigene bleiben.
+            let fresh = Preset::builtins();
+            let old: [(u8, f32, f32, f32); 4] = [(1, 0.7, 0.35, 0.0), (3, 0.25, 0.6, 0.0), (5, 0.8, 0.0, 0.0), (6, 0.85, 0.0, 0.0)];
+            for x in self.presets.iter_mut() {
+                let Some((_, c, b, g)) = old.iter().find(|o| Some(o.0) == x.builtin).copied() else { continue };
+                let n = &fresh[x.builtin.unwrap() as usize];
+                if x.compress == c { x.compress = n.compress }
+                if x.body == b { x.body = n.body }
+                if x.gain_db == g { x.gain_db = n.gain_db }
             }
         }
         self.version = VERSION;
@@ -186,6 +201,8 @@ mod tests {
         assert_eq!((c.presets[1].params(), c.presets[1].key.map(|k| k.vk)), (VoiceParams::CRIME, Some(118)), "Krimi ganz neu, Taste bleibt");
         assert_eq!((c.presets[2].params(), c.presets[2].key.map(|k| k.vk)), (VoiceParams::MEGAPHONE, Some(117)));
         assert_eq!(VoiceParams::MEGAPHONE.horn, 0.0);
+        assert!(c.duck, "Musik macht beim Update Platz für die Stimme");
+        assert_eq!(c.presets[1].body, VoiceParams::CRIME.body, "Brustton auf die neue Wirkung umgerechnet");
     }
     #[test]
     fn stand_0_1_2_behaelt_titel_und_stimmen() {

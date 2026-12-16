@@ -89,6 +89,8 @@ fn handle(mut s: TcpStream, tx: &Sender<Msg>, board: &Board, port: u16) -> std::
             return reply(s, "200 OK", &format!(r#"{{"v":{v},"board":{json}}}"#));
         }
         ["sound", id] => id.parse().ok().map(Msg::Play),
+        ["sound", id, "stop"] => id.parse().ok().map(Msg::StopSound),
+        ["sound", id, "toggle"] => id.parse().ok().map(Msg::ToggleSound),
         ["voice", i] => i.parse().ok().map(Msg::Preset),
         ["voice-off"] => Some(Msg::PresetOff),
         ["song", id] => id.parse().ok().map(Msg::PlaySong),
@@ -132,6 +134,10 @@ mod tests {
         std::thread::spawn(move || serve(l, tx, b2, port));
         assert!(post(port, "/sound/7").contains("200 OK"));
         assert!(matches!(rx.recv_timeout(Duration::from_secs(1)), Ok(Msg::Play(7))));
+        assert!(post(port, "/sound/7/stop").contains("200 OK"));
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(1)), Ok(Msg::StopSound(7))));
+        assert!(post(port, "/sound/7/toggle").contains("200 OK"));
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(1)), Ok(Msg::ToggleSound(7))));
         assert!(post(port, "/voice/3").contains("200 OK"));
         assert!(matches!(rx.recv_timeout(Duration::from_secs(1)), Ok(Msg::Preset(3))));
         for (p, want) in [("/music/restart", "restart"), ("/music/toggle", "toggle"), ("/music/stop", "stop"), ("/song/4", "song"), ("/voice-off", "off"), ("/stop", "all")] {

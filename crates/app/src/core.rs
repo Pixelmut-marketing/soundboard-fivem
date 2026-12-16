@@ -16,6 +16,8 @@ pub enum Param { Pitch, Formant, LowCut, HighCut, Drive, Presence, Noise, Squelc
 pub enum Msg {
     Key(Key), Capture(Option<Target>), ClearKey(Target),
     Play(u32), Preview(u32), StopAll, Mute,
+    /// Einen laufenden Sound vorzeitig beenden; `ToggleSound`: läuft er, stoppen, sonst abspielen
+    StopSound(u32), ToggleSound(u32),
     Import(Vec<PathBuf>), Imported(String, Result<(u32, f32), String>), Rename(u32, String), Page(u32, String), SoundDb(u32, f32), Remove(u32),
     Link(String), LinkDone(String, Result<(u32, String, f32), String>), InstallTools, ToolsDone(Result<(), String>), Status(String),
     PlaySong(u32), RemoveSong(u32), MusicToggle, MusicStop, Seek(f32),
@@ -29,6 +31,9 @@ pub enum Msg {
 }
 
 pub struct Playing { pub sound: u32, pub frames: u64, pub status: Arc<Status>, voice: u32 }
+/// Laufender Sound nur für die Bildschirmfotos
+#[cfg(feature = "shot")]
+impl Playing { pub fn demo(sound: u32, frames: u64, pos: u64) -> Self { let st = Status::default(); st.pos.store(pos, Relaxed); Playing { sound, frames, status: Arc::new(st), voice: u32::MAX } } }
 pub struct Music { pub song: u32, pub frames: u64, pub status: Arc<Status>, pub paused: bool, voice: u32 }
 /// Was die Oberfläche laufend abliest, ohne den Kern zu wecken.
 pub struct Live { pub meters: Arc<Meters>, pub playing: Mutex<Vec<Playing>>, pub music: Mutex<Option<Music>> }
@@ -47,7 +52,9 @@ pub struct Core {
     paths: Paths, with_audio: bool, cfg: Config, h: Handle, mixer: Arc<Mutex<Mixer>>, io: Option<audio::Io>, streamer: Streamer,
     heads: HashMap<u32, Arc<[i16]>>, live: Arc<Live>, voice: u32, muted: bool, capture: Option<Target>,
     devices: audio::Devices, message: String, link: String, linking: u32, jobs: u32, installing: bool, calibrating: bool, recording: bool, last_rec: Option<Vec<f32>>,
-    tx: mpsc::Sender<Msg>, on_view: Box<dyn Fn(View) + Send>, dirty: bool, unsaved: Option<Instant>, retry: Instant, calib_since: Instant, resend: bool,
+    tx: mpsc::Sender<Msg>, on_view: Box<dyn Fn(View) + Send>, dirty: bool,
+    /// Nur der Stand fürs Stream Deck hat sich geändert (welche Sounds laufen): die Oberfläche bleibt, wie sie ist
+    board_dirty: bool, unsaved: Option<Instant>, retry: Instant, calib_since: Instant, resend: bool,
     /// Gerätepaar, zu dem die Echo-Entfernung gerade gelernt hat
     echo_key: Option<String>,
     /// Zuletzt angezeigter Weg Kopfhörer → Mikrofon (µs)
@@ -70,7 +77,7 @@ pub fn start(paths: Paths, with_audio: bool, on_view: impl Fn(View) + Send + 'st
     std::thread::Builder::new().name("core".into()).spawn(move || {
         let mut c = Core { paths, with_audio, cfg, h, mixer: Arc::new(Mutex::new(m)), io: None, streamer: Streamer::start(), heads: HashMap::new(), live: l2, voice: 1, muted: false, capture: None,
             devices: Default::default(), message: String::new(), link: String::new(), linking: 0, jobs: 0, installing: false, calibrating: false, recording: false, last_rec: None, tx: t2, on_view: Box::new(on_view),
-            dirty: true, unsaved: None, retry: Instant::now(), calib_since: Instant::now(), resend: false, echo_key: None, shown_route: 0, board };
+            dirty: true, board_dirty: false, unsaved: None, retry: Instant::now(), calib_since: Instant::now(), resend: false, echo_key: None, shown_route: 0, board };
         c.boot();
         c.run(rx);
     }).expect("Thread");
@@ -174,20 +181,13 @@ impl Core {
             }
             let r = self.live.meters.route_us.load(Relaxed);
             if r.abs_diff(self.shown_route) > 2000 { self.shown_route = r; self.dirty = true }
-            if self.dirty { self.dirty = false; self.publish(); }
+            if self.dirty { self.dirty = false; self.board_dirty = false; self.publish(); }
+            else if self.board_dirty { self.board_dirty = false; self.publish_board(); }
         }
     }
 
     fn publish(&self) {
-        let music = self.live.music.lock().unwrap().as_ref().map(|m| (m.song, m.paused));
-        self.board.set(serde_json::json!({
-            "sounds": self.cfg.sounds.iter().map(|s| serde_json::json!({ "id": s.id, "name": s.name })).collect::<Vec<_>>(),
-            "voices": self.cfg.presets.iter().enumerate().map(|(i, p)| serde_json::json!({ "i": i, "name": p.name, "off": p.builtin == Some(0) })).collect::<Vec<_>>(),
-            "voice": self.cfg.preset,
-            "songs": self.cfg.songs.iter().map(|s| serde_json::json!({ "id": s.id, "title": s.title })).collect::<Vec<_>>(),
-            "music": music.map(|(id, paused)| serde_json::json!({ "song": id, "paused": paused })),
-            "muted": self.muted,
-        }).to_string());
+        self.publish_board();
         (self.on_view)(View {
             cfg: self.cfg.clone(), devices: self.devices.clone(), running: self.io.as_ref().map(|i| i.running.clone()).unwrap_or_default(), muted: self.muted, capture: self.capture,
             message: self.message.clone(), busy: self.jobs > 0 || self.installing, tools: links::ready(&self.paths), calibrating: self.calibrating, recording: self.recording,
@@ -197,11 +197,32 @@ impl Core {
         });
     }
 
+    /// Stand für das Stream Deck
+    fn publish_board(&self) {
+        let music = self.live.music.lock().unwrap().as_ref().map(|m| (m.song, m.paused));
+        let mut playing: Vec<u32> = self.live.playing.lock().unwrap().iter().map(|p| p.sound).collect();
+        playing.sort_unstable();
+        playing.dedup();
+        self.board.set(serde_json::json!({
+            "sounds": self.cfg.sounds.iter().map(|s| serde_json::json!({ "id": s.id, "name": s.name })).collect::<Vec<_>>(),
+            "voices": self.cfg.presets.iter().enumerate().map(|(i, p)| serde_json::json!({ "i": i, "name": p.name, "off": p.builtin == Some(0) })).collect::<Vec<_>>(),
+            "voice": self.cfg.preset,
+            "songs": self.cfg.songs.iter().map(|s| serde_json::json!({ "id": s.id, "title": s.title })).collect::<Vec<_>>(),
+            "music": music.map(|(id, paused)| serde_json::json!({ "song": id, "paused": paused })),
+            "muted": self.muted,
+            "playing": playing,
+        }).to_string());
+    }
+
     fn events(&mut self) {
         while let Ok(e) = self.h.events.pop() {
             match e {
                 Event::Free(v) => {
-                    self.live.playing.lock().unwrap().retain(|p| p.voice != v.id);
+                    let mut p = self.live.playing.lock().unwrap();
+                    let n = p.len();
+                    p.retain(|p| p.voice != v.id);
+                    if p.len() != n { self.board_dirty = true }
+                    drop(p);
                     let mut m = self.live.music.lock().unwrap();
                     if m.as_ref().is_some_and(|m| m.voice == v.id) { *m = None; self.dirty = true; }
                 }
@@ -238,9 +259,16 @@ impl Core {
         let Ok(info) = decode::read_info(&path) else { self.say("Die Sounddatei fehlt oder ist beschädigt."); return };
         let head = self.heads.get(&id).cloned();
         if let Some(v) = self.open(&path, head, 0, info.gain(), db) {
-            if !preview { self.live.playing.lock().unwrap().push(Playing { sound: id, frames: info.frames, status: v.status.clone(), voice: v.id }); }
+            if !preview { self.live.playing.lock().unwrap().push(Playing { sound: id, frames: info.frames, status: v.status.clone(), voice: v.id }); self.board_dirty = true; }
             self.send(if preview { Cmd::Preview(v) } else { Cmd::PlaySound(v) });
         }
+    }
+
+    fn is_playing(&self, id: u32) -> bool { self.live.playing.lock().unwrap().iter().any(|p| p.sound == id) }
+    /// Alle laufenden Durchgänge dieses Sounds beenden (weich ausgeblendet wie bei „Alles stoppen“)
+    fn stop_sound(&mut self, id: u32) {
+        let v: Vec<u32> = self.live.playing.lock().unwrap().iter().filter(|p| p.sound == id).map(|p| p.voice).collect();
+        for v in v { self.send(Cmd::StopSound(v)) }
     }
 
     fn play_song(&mut self, id: u32, from: u64) {
@@ -294,6 +322,8 @@ impl Core {
             Msg::Capture(t) => { self.capture = t; self.dirty = true }
             Msg::ClearKey(t) => { if let Some(s) = self.key_slot(t) { *s = None } self.changed() }
             Msg::Play(id) => self.play_sound(id, false),
+            Msg::StopSound(id) => self.stop_sound(id),
+            Msg::ToggleSound(id) => if self.is_playing(id) { self.stop_sound(id) } else { self.play_sound(id, false) },
             Msg::Preview(id) => self.play_sound(id, true),
             Msg::StopAll => { self.send(Cmd::StopAll); *self.live.music.lock().unwrap() = None; self.dirty = true }
             Msg::Mute => { self.muted = !self.muted; self.apply(); self.dirty = true }
@@ -521,10 +551,21 @@ mod tests {
         wait(&|v| v.link.contains("https://"));
         tx.send(Msg::Mute).unwrap();
         wait(&|v| v.muted);
+        // Umschalten bei laufendem Sound: nur stoppen, kein neuer Start (der würde ohne Gerät melden)
+        live.playing.lock().unwrap().push(Playing { sound: id, frames: 1, status: Arc::default(), voice: 99 });
+        tx.send(Msg::ToggleSound(id)).unwrap();
+        tx.send(Msg::StopSound(id)).unwrap();
+        tx.send(Msg::Mute).unwrap();
+        let v = wait(&|v| !v.muted);
+        assert!(!v.message.contains("Kein Audiogerät"), "Umschalten hat neu gestartet statt zu stoppen");
+        live.playing.lock().unwrap().clear();
         // Ohne Gerät: klare Meldung statt hängender Wiedergabe
         tx.send(Msg::Play(id)).unwrap();
         wait(&|v| v.message.contains("Kein Audiogerät"));
         assert!(live.playing.lock().unwrap().is_empty());
+        // ohne laufenden Sound startet Umschalten ihn (hier ohne Gerät: die Meldung)
+        tx.send(Msg::ToggleSound(id)).unwrap();
+        wait(&|v| v.message.contains("Kein Audiogerät"));
         tx.send(Msg::Quit).unwrap();
         std::thread::sleep(Duration::from_millis(400));
         let c = Config::load(&paths);

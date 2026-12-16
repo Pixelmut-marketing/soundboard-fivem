@@ -1,5 +1,5 @@
 //! Der Mischer. Läuft im Takt des virtuellen Kabels, ohne Speicheranforderung und ohne Sperren.
-use crate::{FS, RATE, TARGET_LUFS, biquad::Biquad, calib::Calibration, db_to_lin, denoise::{self, Denoiser}, echo::Echo,
+use crate::{FS, RATE, TARGET_LUFS, biquad::Biquad, broadcast::{Fold, MusicTx}, calib::Calibration, db_to_lin, denoise::{self, Denoiser}, echo::Echo,
     dynamics::{LOOKAHEAD, Leveler, Limiter}, fx::{VoiceChain, VoiceParams}, reverb::Reverb, stream::Voice};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::{Arc, atomic::{AtomicBool, AtomicU32, Ordering::Relaxed}};
@@ -95,7 +95,7 @@ impl Smooth { #[inline] fn to(&mut self, t: f32) -> f32 { self.0 += (t - self.0)
 
 pub struct Mixer {
     cmd: Consumer<Cmd>, ev: Producer<Event>, meters: Arc<Meters>,
-    s: Settings, g_mic: Smooth, g_music: Smooth, g_sounds: Smooth, g_mon: Smooth, g_self: Smooth, g_duck: Smooth, g_rev: Smooth,
+    s: Settings, g_mic: Smooth, g_music: Smooth, g_sounds: Smooth, g_mon: Smooth, g_self: Smooth, g_rev: Smooth,
     hp: Biquad, dn: Box<Denoiser>, ec: Box<Echo>, open: bool, lev: Leveler,
     /// Spricht man gerade? Beim Mithören lernt die Echo-Entfernung dann nicht (sonst würde sie die eigene Stimme entfernen)
     talking: bool,
@@ -104,6 +104,8 @@ pub struct Mixer {
     chain: [VoiceChain; 2], act: usize, xf: f32, pending: Option<VoiceParams>,
     rev: Reverb, rev_tail: u32,
     slots: [Option<Box<Voice>>; SLOTS], music: Option<u32>,
+    /// Musik für den Sprachkanal: Stereo sinnvoll nach Mono, dann aufbereitet (Kanal und Spiegel ohne Versatz)
+    fold: Fold, tx: Box<MusicTx>, tx_mon: Box<MusicTx>,
     line: Vec<f32>, lw: usize, sync_cur: f32, sync_fade: f32, sync_next: f32,
     lim_out: Limiter<1>, lim_mon: Limiter<2>,
     calib: Option<Box<Calibration>>, recording: Option<Box<Recording>>,
@@ -116,11 +118,12 @@ pub fn mixer() -> (Mixer, Handle) {
     let meters = Arc::new(Meters::default());
     let m = Mixer {
         cmd: crx, ev: etx, meters: meters.clone(), s: Settings::default(),
-        g_mic: Smooth(1.0), g_music: Smooth(0.0), g_sounds: Smooth(1.0), g_mon: Smooth(1.0), g_self: Smooth(0.0), g_duck: Smooth(1.0), g_rev: Smooth(0.0),
+        g_mic: Smooth(1.0), g_music: Smooth(0.0), g_sounds: Smooth(1.0), g_mon: Smooth(1.0), g_self: Smooth(0.0), g_rev: Smooth(0.0),
         hp: Biquad::highpass(FS, 90.0), dn: Box::new(Denoiser::new()), ec: Box::new(Echo::new()), route: 0.0, open: false, talking: false, lev: Leveler::new(TARGET_LUFS),
         chain: [VoiceChain::new(), VoiceChain::new()], act: 0, xf: 1.0, pending: None,
         rev: Reverb::new(), rev_tail: 0,
         slots: [const { None }; SLOTS], music: None,
+        fold: Fold::new(), tx: Box::new(MusicTx::new()), tx_mon: Box::new(MusicTx::new()),
         line: vec![0.0; DELAY], lw: 0, sync_cur: 0.0, sync_fade: 1.0, sync_next: 0.0,
         lim_out: Limiter::new(-1.5), lim_mon: Limiter::new(-1.0),
         calib: None, recording: None, bus_p: Box::new([0.0; MAX_BLOCK * 2]), bus_m: Box::new([0.0; MAX_BLOCK * 2]), bus_s: Box::new([0.0; MAX_BLOCK * 2]),
@@ -228,7 +231,6 @@ impl Mixer {
 
         let (t_mic, t_mus, t_snd, t_mon) = (if self.s.mic_mute { 0.0 } else { db_to_lin(self.s.mic_db) }, db_to_lin(self.s.music_db), db_to_lin(self.s.sounds_db), db_to_lin(self.s.monitor_db));
         let t_self = self.s.self_listen as u8 as f32;
-        let duck = db_to_lin(-self.s.duck_db.abs());
         let (mut pk_mic, mut pk_v, mut pk_m, mut pk_s, mut pk_o) = (0f32, 0f32, 0f32, 0f32, 0f32);
 
         for i in 0..n {
@@ -270,7 +272,8 @@ impl Mixer {
             pk_v = pk_v.max(y.abs());
 
             // Musik und Sounds
-            let d = self.g_duck.to(if self.s.duck_db != 0.0 && open && self.s.gate { duck } else { 1.0 });
+            // Stimme vor Musik: Spricht man, macht die Musik Platz
+            let talk = self.s.duck_db != 0.0 && open && self.s.gate && !self.s.mic_mute;
             let gm = self.g_music.to(t_mus);
             let gs = self.g_sounds.to(t_snd);
             let m = [self.bus_m[i * 2] * gm, self.bus_m[i * 2 + 1] * gm];
@@ -278,7 +281,8 @@ impl Mixer {
             pk_m = pk_m.max(m[0].abs()).max(m[1].abs());
             pk_s = pk_s.max(s[0].abs()).max(s[1].abs());
 
-            self.line[self.lw] = (m[0] + m[1]) * 0.5;
+            let mono = self.fold.run(m[0], m[1]);
+            self.line[self.lw] = mono;
             let tap = |k: f32| self.line[(self.lw + DELAY - k as usize) & (DELAY - 1)];
             let mut dm = tap(self.sync_cur);
             if self.sync_fade < 1.0 {
@@ -288,7 +292,8 @@ impl Mixer {
             }
             self.lw = (self.lw + 1) & (DELAY - 1);
 
-            let mix = y + dm * d + (s[0] + s[1]) * 0.5;
+            let dm = self.tx.run(dm, talk);
+            let mix = y + dm + (s[0] + s[1]) * 0.5;
             let mix = if test.is_some() { 0.0 } else { mix };
             let o = self.lim_out.run([mix])[0];
             pk_o = pk_o.max(o.abs());
@@ -301,7 +306,9 @@ impl Mixer {
             let k = if test.is_some() { 0.0 } else { gmon };
             // Kopfhörer: normal Musik in Stereo und Sounds. Als Spiegel genau der Mix der anderen (mono, mit der
             // eigenen Stimme samt Effekt und Hall); nur das Lied kommt ohne Versatz, damit man im Takt singt.
-            let mirror = y + (m[0] + m[1]) * 0.5 * d + (s[0] + s[1]) * 0.5;
+            let mm = self.tx_mon.run(mono, talk);
+            let d = self.tx_mon.level;
+            let mirror = y + mm + (s[0] + s[1]) * 0.5;
             let l = (m[0] * d + s[0]) * (1.0 - gself) + mirror * gself + self.bus_p[i * 2];
             let r = (m[1] * d + s[1]) * (1.0 - gself) + mirror * gself + self.bus_p[i * 2 + 1];
             mon[i] = self.lim_mon.run([l * k + t, r * k + t]);

@@ -1,16 +1,16 @@
 {
-	"Name": "Soundboard",
-	"Description": "Steuert dein Soundboard: Sounds abspielen, Stimmen wählen, Musik starten, stoppen und wechseln.",
+	"Name": "Decoy",
+	"Description": "Steuert Decoy: Sounds abspielen, Stimmen wählen, Mikrofon stumm schalten, Musik starten, stoppen und wechseln.",
 	"Author": "Pixelmut",
 	"UUID": "de.pixelmut.soundboard",
-	"Version": "1.0.0.0",
+	"Version": "1.1.0.0",
 	"SDKVersion": 2,
 	"CodePath": "bin/plugin.js",
 	"Nodejs": { "Version": "24" },
 	"Software": { "MinimumVersion": "7.1" },
 	"OS": [{ "Platform": "windows", "MinimumVersion": "10" }],
 	"Icon": "imgs/plugin",
-	"Category": "Soundboard",
+	"Category": "Decoy",
 	"CategoryIcon": "imgs/category",
 	"PropertyInspectorPath": "ui/einstellungen.html",
 	"Actions": [
@@ -18,10 +18,11 @@
 			"Name": "Sound",
 			"UUID": "de.pixelmut.soundboard.sound",
 			"Icon": "imgs/a-sound",
-			"Tooltip": "Spielt einen Sound aus deinem Soundboard ab",
+			"Tooltip": "Spielt einen Sound aus Decoy ab; die Taste leuchtet, solange er läuft. Nochmal drücken startet ihn neu oder stoppt ihn, je nach Einstellung",
 			"Controllers": ["Keypad"],
 			"SupportedInMultiActions": true,
-			"States": [{ "Image": "imgs/k-sound", "TitleAlignment": "bottom" }]
+			"DisableAutomaticStates": true,
+			"States": [{ "Image": "imgs/k-sound", "TitleAlignment": "bottom" }, { "Image": "imgs/k-sound-on", "TitleAlignment": "bottom" }]
 		},
 		{
 			"Name": "Stimme",
@@ -42,6 +43,16 @@
 			"SupportedInMultiActions": true,
 			"DisableAutomaticStates": true,
 			"States": [{ "Image": "imgs/k-voice-off", "TitleAlignment": "bottom", "Title": "Ohne Effekt" }, { "Image": "imgs/k-voice-off-on", "TitleAlignment": "bottom", "Title": "Ohne Effekt" }]
+		},
+		{
+			"Name": "Mikrofon stumm",
+			"UUID": "de.pixelmut.soundboard.mute",
+			"Icon": "imgs/a-mute",
+			"Tooltip": "Schaltet dein Mikrofon stumm und wieder an; die Taste leuchtet rot, solange du stumm bist",
+			"Controllers": ["Keypad"],
+			"SupportedInMultiActions": true,
+			"DisableAutomaticStates": true,
+			"States": [{ "Image": "imgs/k-mic", "TitleAlignment": "bottom", "Title": "Mikro an" }, { "Image": "imgs/k-mic-muted", "TitleAlignment": "bottom", "Title": "Stumm" }]
 		},
 		{
 			"Name": "Musik",

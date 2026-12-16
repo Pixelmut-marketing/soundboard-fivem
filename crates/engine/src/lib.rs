@@ -1,5 +1,6 @@
 //! Audiokern des Soundboards. Ohne Plattformabhängigkeiten, dadurch vollständig testbar.
 pub mod biquad;
+pub mod broadcast;
 pub mod calib;
 pub mod decode;
 pub mod denoise;
