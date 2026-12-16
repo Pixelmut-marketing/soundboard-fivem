@@ -61,7 +61,11 @@ fn main() {
     // KRIMI_NUR_VERSTELLEN=1: nur die Tonhöhe verstellen, ohne Telefon und Verzerrer, um das Verstellen allein zu messen
     let p = if std::env::var_os("KRIMI_NUR_VERSTELLEN").is_some() {
         VoiceParams { pitch: VoiceParams::CRIME.pitch, formant: VoiceParams::CRIME.formant, mask: 1.0, ..VoiceParams::CLEAN }
-    } else { VoiceParams::CRIME };
+    } else {
+        // KRIMI_ART=1 oder 2: Digitalchip oder Gehäuse prüfen
+        let k = std::env::var("KRIMI_ART").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        VoiceParams { device_kind: k, ..VoiceParams::CRIME }
+    };
     let ratio = (p.pitch / 12.0).exp2();
     let lat = p.latency();
     let (mut tv, mut tl, mut tu, mut tn) = (0, 0, 0, 0);

@@ -18,26 +18,33 @@ pub struct Song { pub id: u32, pub title: String, #[serde(default)] pub source: 
 pub struct Preset { pub name: String, pub key: Option<Key>, pub pitch: f32, pub formant: f32, pub low_cut: f32, pub high_cut: f32, pub drive: f32,
     pub presence: f32, pub noise: f32, pub squelch: f32, pub rotor: f32, pub compress: f32, pub gain_db: f32,
     pub body: f32, pub horn: f32, pub space: f32, pub mask: f32, pub device: f32,
+    /// Art des Stimmverzerrers (0 Schnarren, 1 Digitalchip, 2 Gehäuse)
+    pub device_kind: u8,
     /// Mitgeliefert: lässt sich anpassen und zurücksetzen, aber nicht löschen
     pub builtin: Option<u8> }
 impl Default for Preset { fn default() -> Self { Self::from("", VoiceParams::CLEAN) } }
 impl Preset {
     pub fn from(name: &str, p: VoiceParams) -> Self {
         Self { name: name.into(), key: None, pitch: p.pitch, formant: p.formant, low_cut: p.low_cut, high_cut: p.high_cut, drive: p.drive, presence: p.presence,
-               noise: p.noise, squelch: p.squelch, rotor: p.rotor, compress: p.compress, gain_db: p.gain_db, body: p.body, horn: p.horn, space: p.space, mask: p.mask, device: p.device, builtin: None }
+               noise: p.noise, squelch: p.squelch, rotor: p.rotor, compress: p.compress, gain_db: p.gain_db, body: p.body, horn: p.horn, space: p.space, mask: p.mask, device: p.device, device_kind: p.device_kind, builtin: None }
     }
     pub fn params(&self) -> VoiceParams {
         let c = |v: f32, a: f32, b: f32| if v.is_finite() { v.clamp(a, b) } else { a.max(0.0) };
         VoiceParams { pitch: c(self.pitch, -12.0, 12.0), formant: c(self.formant, -8.0, 8.0), low_cut: c(self.low_cut, 0.0, 2000.0),
             high_cut: if self.high_cut <= 0.0 { 0.0 } else { c(self.high_cut, 1200.0, 16000.0) }, drive: c(self.drive, 0.0, 1.0), presence: c(self.presence, 0.0, 1.0),
             noise: c(self.noise, 0.0, 1.0), squelch: c(self.squelch, 0.0, 1.0), rotor: c(self.rotor, 0.0, 1.0), compress: c(self.compress, 0.0, 1.0), gain_db: c(self.gain_db, -12.0, 12.0),
-            body: c(self.body, 0.0, 1.0), horn: c(self.horn, 0.0, 1.0), space: c(self.space, 0.0, 1.0), mask: c(self.mask, 0.0, 1.0), device: c(self.device, 0.0, 1.0) }
+            body: c(self.body, 0.0, 1.0), horn: c(self.horn, 0.0, 1.0), space: c(self.space, 0.0, 1.0), mask: c(self.mask, 0.0, 1.0), device: c(self.device, 0.0, 1.0), device_kind: self.device_kind.min(2) }
     }
+    /// Mitgelieferte Stimmen in der Reihenfolge der Anzeige. Die Nummer bleibt fest, auch wenn neue dazukommen
+    /// (die drei Krimi-Arten stehen zusammen, obwohl B und C erst später kamen).
     pub fn builtins() -> Vec<Self> {
-        [("Klar", VoiceParams::CLEAN), ("Krimi", VoiceParams::CRIME), ("Heller", VoiceParams::BRIGHT), ("Dunkler", VoiceParams::DARK),
-         ("Megafon", VoiceParams::MEGAPHONE), ("Funkgerät", VoiceParams::RADIO), ("Helikopter", VoiceParams::HELI)]
-            .into_iter().enumerate().map(|(i, (n, p))| Self { builtin: Some(i as u8), ..Self::from(n, p) }).collect()
+        [(0, "Klar", VoiceParams::CLEAN), (1, "Krimi", VoiceParams::CRIME), (7, "Krimi Digital", VoiceParams::CRIME_DIGITAL), (8, "Krimi Metall", VoiceParams::CRIME_METAL),
+         (2, "Heller", VoiceParams::BRIGHT), (3, "Dunkler", VoiceParams::DARK),
+         (4, "Megafon", VoiceParams::MEGAPHONE), (5, "Funkgerät", VoiceParams::RADIO), (6, "Helikopter", VoiceParams::HELI)]
+            .into_iter().map(|(i, n, p)| Self { builtin: Some(i), ..Self::from(n, p) }).collect()
     }
+    /// Die mitgelieferte Stimme mit dieser Nummer, frisch
+    pub fn builtin(id: u8) -> Option<Self> { Self::builtins().into_iter().find(|p| p.builtin == Some(id)) }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -64,7 +71,7 @@ pub struct Config {
 /// 3: Takt-Ausgleich läuft automatisch, eine Messung ist nur noch Feinkorrektur
 /// 4: Megafon wieder wie in 0.1.1, dazu Hall im Freien; Klar ist „Ohne Effekt“ und hat keine eigenen Einstellungen mehr
 /// 5: Musik macht in den Mitten Platz, Brustton und Verdichtung umgerechnet
-/// 6: Krimi nach einer Klangvorlage ganz neu gebaut; die alten Krimi-Werte passen nicht mehr dazu
+/// 6: Krimi ganz neu gebaut (voll, verständlich), dazu Krimi Digital und Krimi Metall direkt dahinter
 pub const VERSION: u32 = 6;
 impl Default for Config {
     fn default() -> Self {
@@ -85,18 +92,16 @@ impl Config {
     /// weil ältere Fassungen laute Musik beim Einlesen übersteuert haben.
     fn upgrade(&mut self, p: &Paths) {
         if self.version < 2 {
-            let fresh = Preset::builtins();
             for x in self.presets.iter_mut() {
-                if let Some(n) = x.builtin.and_then(|b| fresh.get(b as usize)) { *x = Preset { key: x.key, ..n.clone() } }
+                if let Some(n) = x.builtin.and_then(Preset::builtin) { *x = Preset { key: x.key, ..n } }
             }
             for s in self.songs.drain(..) { let _ = fs::remove_file(p.song(s.id)); }
         }
         // Frühere Messungen enthielten den ganzen Weg; jetzt misst die App den selbst, die alte Zahl passt nicht mehr
         if self.version < 3 { self.sync = None }
         if self.version < 4 {
-            let fresh = Preset::builtins();
             for x in self.presets.iter_mut().filter(|x| matches!(x.builtin, Some(0) | Some(1) | Some(4))) {
-                if let Some(n) = x.builtin.and_then(|b| fresh.get(b as usize)) { *x = Preset { key: x.key, ..n.clone() } }
+                if let Some(n) = x.builtin.and_then(Preset::builtin) { *x = Preset { key: x.key, ..n } }
             }
         }
         // Musik macht jetzt in den Mitten Platz statt nur leiser zu werden; das soll gleich an sein
@@ -104,20 +109,23 @@ impl Config {
             self.duck = true;
             // Brustton und Verdichtung wirken jetzt bei jedem Effekt; die mitgelieferten Werte sind so umgerechnet,
             // dass die Effekte gleich klingen. Nur unverstellte Werte werden ersetzt, eigene bleiben.
-            let fresh = Preset::builtins();
             let old: [(u8, f32, f32, f32); 4] = [(1, 0.7, 0.35, 0.0), (3, 0.25, 0.6, 0.0), (5, 0.8, 0.0, 0.0), (6, 0.85, 0.0, 0.0)];
             for x in self.presets.iter_mut() {
                 let Some((_, c, b, g)) = old.iter().find(|o| Some(o.0) == x.builtin).copied() else { continue };
-                let n = &fresh[x.builtin.unwrap() as usize];
+                let Some(n) = x.builtin.and_then(Preset::builtin) else { continue };
                 if x.compress == c { x.compress = n.compress }
                 if x.body == b { x.body = n.body }
                 if x.gain_db == g { x.gain_db = n.gain_db }
             }
         }
-        // Krimi ist ein anderer Klang geworden (voller statt Telefon, Schnarren statt Zerhacken): ganz neu, Taste bleibt
+        // Krimi ist ein anderer Klang geworden (voll statt Telefon, verständlich): ganz neu, Taste bleibt.
+        // Dazu die zwei weiteren Arten direkt hinter Krimi; die gewählte Stimme bleibt dieselbe.
         if self.version < 6 {
-            let fresh = Preset::builtins();
-            for x in self.presets.iter_mut().filter(|x| x.builtin == Some(1)) { *x = Preset { key: x.key, ..fresh[1].clone() } }
+            for x in self.presets.iter_mut().filter(|x| x.builtin == Some(1)) { if let Some(n) = Preset::builtin(1) { *x = Preset { key: x.key, ..n } } }
+            let at = self.presets.iter().position(|x| x.builtin == Some(1)).map(|i| i + 1).unwrap_or(self.presets.len());
+            let add: Vec<Preset> = [7, 8].into_iter().filter(|b| !self.presets.iter().any(|x| x.builtin == Some(*b))).filter_map(Preset::builtin).collect();
+            if self.preset >= at { self.preset += add.len() }
+            for (k, x) in add.into_iter().enumerate() { self.presets.insert(at + k, x) }
         }
         self.version = VERSION;
     }
@@ -206,7 +214,8 @@ mod tests {
         let c = Config::load(&p);
         assert_eq!((c.presets[0].params(), c.presets[0].key.map(|k| k.vk)), (VoiceParams::CLEAN, Some(116)));
         assert_eq!((c.presets[1].params(), c.presets[1].key.map(|k| k.vk)), (VoiceParams::CRIME, Some(118)), "Krimi ganz neu, Taste bleibt");
-        assert_eq!((c.presets[2].params(), c.presets[2].key.map(|k| k.vk)), (VoiceParams::MEGAPHONE, Some(117)));
+        // dahinter die zwei Krimi-Arten, die mit 0.1.7 dazukamen
+        assert_eq!((c.presets[4].params(), c.presets[4].key.map(|k| k.vk)), (VoiceParams::MEGAPHONE, Some(117)));
         assert_eq!(VoiceParams::MEGAPHONE.horn, 0.0);
         assert!(c.duck, "Musik macht beim Update Platz für die Stimme");
         assert_eq!(c.presets[1].body, VoiceParams::CRIME.body, "Brustton auf die neue Wirkung umgerechnet");
@@ -219,10 +228,14 @@ mod tests {
         let p = Paths { root };
         // Stand von 0.1.6: alter Krimi mit Taste, eigene Stimme bleibt unberührt
         fs::write(p.config(), r#"{"version":5,"presets":[{"name":"Klar","builtin":0},{"name":"Krimi","builtin":1,"pitch":-7.0,"low_cut":260.0,"high_cut":3600.0,"mask":1.0,"device":0.7,"key":{"vk":118}},
-            {"name":"Meine","pitch":-3.0,"device":0.5}]}"#).unwrap();
+            {"name":"Meine","pitch":-3.0,"device":0.5}],"preset":2}"#).unwrap();
         let c = Config::load(&p);
         assert_eq!((c.presets[1].params(), c.presets[1].key.map(|k| k.vk)), (VoiceParams::CRIME, Some(118)));
-        assert_eq!((c.presets[2].pitch, c.presets[2].device), (-3.0, 0.5));
+        // die zwei weiteren Krimi-Arten stehen direkt dahinter, die eigene Stimme rückt nach
+        assert_eq!((c.presets[2].params(), c.presets[2].name.as_str()), (VoiceParams::CRIME_DIGITAL, "Krimi Digital"));
+        assert_eq!((c.presets[3].params(), c.presets[3].name.as_str()), (VoiceParams::CRIME_METAL, "Krimi Metall"));
+        assert_eq!((c.presets[4].pitch, c.presets[4].device), (-3.0, 0.5));
+        assert_eq!(c.preset, 4, "die eigene Stimme bleibt gewählt");
     }
     #[test]
     fn stand_0_1_2_behaelt_titel_und_stimmen() {

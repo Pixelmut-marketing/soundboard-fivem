@@ -27,7 +27,7 @@ fn write_wav(p: &Path, x: &[f32]) {
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut p = match a[0].as_str() {
-        "krimi" => VoiceParams::CRIME, "megafon" => VoiceParams::MEGAPHONE, "heli" => VoiceParams::HELI, "funk" => VoiceParams::RADIO, _ => VoiceParams::CLEAN,
+        "krimi" => VoiceParams::CRIME, "krimi-digital" => VoiceParams::CRIME_DIGITAL, "krimi-metall" => VoiceParams::CRIME_METAL, "megafon" => VoiceParams::MEGAPHONE, "heli" => VoiceParams::HELI, "funk" => VoiceParams::RADIO, _ => VoiceParams::CLEAN,
     };
     if let Some(d) = a.get(3).and_then(|v| v.parse().ok()) { p.device = d; }
     let x = read_wav(Path::new(&a[1]));

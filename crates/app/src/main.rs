@@ -74,11 +74,13 @@ fn deck_outdated() -> bool {
     let ours = manifest_version(include_str!("../../../streamdeck/de.pixelmut.soundboard.sdPlugin/manifest.json"));
     deck_version().is_some_and(|v| Some(v) != ours)
 }
-/// Kurzbeschreibung der Stimmen in der Reihenfolge von `Preset::builtins`
+/// Kurzbeschreibung der mitgelieferten Stimmen, nach ihrer Nummer
 fn note(builtin: Option<u8>) -> &'static str {
     match builtin {
         Some(0) => "Deine Stimme, sauber, ohne Effekt",
-        Some(1) => "Unkenntlich tief, wie ein anonymer Zeuge",
+        Some(1) => "Stimmverzerrer, der schnarrt",
+        Some(7) => "Stimmverzerrer mit Digitalchip",
+        Some(8) => "Stimmverzerrer mit Blechgehäuse",
         Some(2) => "Höher und heller",
         Some(3) => "Tiefer und voller, mit mehr Brust",
         Some(4) => "Durchsage auf offener Straße, mit Hall",
@@ -128,7 +130,7 @@ fn apply(a: &mut App) {
     w.set_songs(ModelRc::new(VecModel::from(c.songs.iter().map(|x| SongItem { id: x.id as i32, title: s(&x.title), time: s(clock(x.seconds)), playing: playing == Some(x.id) }).collect::<Vec<_>>())));
     if let Some(x) = c.sounds.iter().find(|x| x.id == a.sel) { w.set_edit(Edit { id: x.id as i32, name: s(&x.name), page: s(&x.page), key: key(&x.key), db: x.db }) }
     let p = &c.presets[c.preset];
-    w.set_voice(Voice { index: c.preset as i32, kind: p.builtin.map(|b| b as i32).unwrap_or(-1), name: s(&p.name), note: s(note(p.builtin)), key: key(&p.key), builtin: p.builtin.is_some(),
+    w.set_voice(Voice { index: c.preset as i32, kind: p.builtin.map(|b| if b == 7 || b == 8 { 1 } else { b as i32 }).unwrap_or(-1), name: s(&p.name), note: s(note(p.builtin)), key: key(&p.key), builtin: p.builtin.is_some(),
         pitch: p.pitch, formant: p.formant, low: p.low_cut, high: if p.high_cut <= 0.0 { 12_000.0 } else { p.high_cut },
         drive: p.drive, presence: p.presence, noise: p.noise, squelch: p.squelch, rotor: p.rotor, compress: p.compress, gain: p.gain_db, body: p.body, horn: p.horn, space: p.space, device: p.device });
     w.set_mix(Mix { mic: c.mic_db, music: c.music_db, sounds: c.sounds_db, monitor: c.monitor_db, reverb: c.reverb, size: c.reverb_size, self_listen: c.self_listen, echo: c.echo, gate: c.gate, auto: c.auto_level, duck: c.duck, light: c.light, tray: c.close_to_tray });

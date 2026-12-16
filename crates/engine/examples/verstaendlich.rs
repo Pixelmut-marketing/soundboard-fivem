@@ -74,7 +74,7 @@ fn score(a: &[f32], b: &[f32]) -> Vec<f32> {
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut p = match a[0].as_str() {
-        "krimi" => VoiceParams::CRIME, "megafon" => VoiceParams::MEGAPHONE, "heli" => VoiceParams::HELI, "funk" => VoiceParams::RADIO, _ => VoiceParams::CLEAN,
+        "krimi" => VoiceParams::CRIME, "krimi-digital" => VoiceParams::CRIME_DIGITAL, "krimi-metall" => VoiceParams::CRIME_METAL, "megafon" => VoiceParams::MEGAPHONE, "heli" => VoiceParams::HELI, "funk" => VoiceParams::RADIO, _ => VoiceParams::CLEAN,
     };
     if let Some(d) = std::env::var("VERZERRER").ok().and_then(|v| v.parse().ok()) { p.device = d; }
     // SETZE="drive=0,compress=0.5": einzelne Werte zum Ausprobieren

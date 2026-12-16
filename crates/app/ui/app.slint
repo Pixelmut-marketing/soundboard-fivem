@@ -319,14 +319,17 @@ export component AppWindow inherits Window {
                 }
                 Rectangle { height: 6px; }
                 Rectangle {
-                    // so hoch wie die Stimmen, bei vielen eigenen Stimmen scrollbar
+                    // so hoch wie die Stimmen, bei vielen eigenen Stimmen scrollbar. Die acht mitgelieferten
+                    // (vier Reihen) bleiben auch im kleinsten Fenster ohne Scrollen sichtbar: dort werden die
+                    // Knöpfe etwas flacher statt dass eine Reihe verschwindet.
                     preferred-height: ceil(root.presets.length / 2) * 48px;
                     vertical-stretch: 0;
-                    min-height: 96px;
+                    min-height: min(ceil(root.presets.length / 2) * 48px - 6px, 142px);
                     clip: true;
                     vg := Flickable {
                         property <length> gap: 6px;
-                        property <length> th: 42px;
+                        // flacher, wenn die ersten vier Reihen sonst nicht ganz passen
+                        property <length> th: max(31px, min(42px, (self.height + self.gap) / min(4, ceil(root.presets.length / 2)) - self.gap));
                         property <length> tw: (self.width - self.gap) / 2;
                         content-height: ceil(root.presets.length / 2) * (self.th + self.gap);
                         for p[i] in root.presets: Chip {

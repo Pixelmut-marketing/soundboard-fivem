@@ -34,16 +34,21 @@ pub struct VoiceParams {
     pub space: f32,
     /// 0 oder 1, lückenlos verstellen: auch wo keine Tonhöhe erkannt wird, kommt nie die echte Stimme durch
     pub mask: f32,
-    /// 0..1, Stimmverzerrer wie aus Entführer-Telefonaten im Film: grobe Digitalabtastung, Schnarren, Blech
+    /// 0..1, Stärke des Stimmverzerrers
     pub device: f32,
+    /// Art des Stimmverzerrers: 0 Schnarren, 1 Digitalchip, 2 Gehäuse (metallisch)
+    pub device_kind: u8,
 }
 
 impl VoiceParams {
-    pub const CLEAN: Self = Self { pitch: 0.0, formant: 0.0, low_cut: 0.0, high_cut: 0.0, drive: 0.0, presence: 0.0, noise: 0.0, squelch: 0.0, rotor: 0.0, compress: 0.0, gain_db: 0.0, body: 0.0, horn: 0.0, space: 0.0, mask: 0.0, device: 0.0 };
-    /// Erpresser mit Stimmverzerrer, nach einer Klangvorlage: tief und voll, schnarrt im festen Takt, rau und körnig darüber.
-    /// Lückenlos verstellt, auch beim Flüstern kommt nie die echte Stimme durch.
-    pub const CRIME: Self = Self { pitch: -5.0, formant: -3.0, low_cut: 0.0, high_cut: 9000.0, drive: 0.15, presence: 0.0, compress: 0.5, body: 0.2,
-        gain_db: 0.0, mask: 1.0, device: 0.7, ..Self::CLEAN };
+    pub const CLEAN: Self = Self { pitch: 0.0, formant: 0.0, low_cut: 0.0, high_cut: 0.0, drive: 0.0, presence: 0.0, noise: 0.0, squelch: 0.0, rotor: 0.0, compress: 0.0, gain_db: 0.0, body: 0.0, horn: 0.0, space: 0.0, mask: 0.0, device: 0.0, device_kind: 0 };
+    /// Erpresser mit Stimmverzerrer: tief, voll statt Telefon, hörbar elektronisch, dabei jedes Wort verständlich.
+    /// Lückenlos verstellt, auch beim Flüstern kommt nie die echte Stimme durch. Drei Arten des Geräts:
+    /// Schnarren (A), Digitalchip (B), metallisches Gehäuse (C).
+    pub const CRIME: Self = Self { pitch: -5.0, formant: -2.5, low_cut: 0.0, high_cut: 9000.0, drive: 0.15, presence: 0.0, compress: 0.5, body: 0.2,
+        gain_db: 0.0, mask: 1.0, device: 0.7, device_kind: 0, ..Self::CLEAN };
+    pub const CRIME_DIGITAL: Self = Self { device_kind: 1, ..Self::CRIME };
+    pub const CRIME_METAL: Self = Self { device_kind: 2, ..Self::CRIME };
     pub const BRIGHT: Self = Self { pitch: 4.0, formant: 2.0, ..Self::CLEAN };
     /// Dieselbe Person, nur tiefer und voller: Klangfarbe kaum verschoben, dafür Brustton
     pub const DARK: Self = Self { pitch: -3.0, formant: -1.0, body: 0.4, compress: 0.7, gain_db: -3.0, ..Self::CLEAN };
@@ -134,11 +139,11 @@ impl Rotor {
     }
 }
 
-/// Stimmverzerrer, nach einer Vorlage vermessen und nachgebaut: Die Stimme schnarrt in einem festen Takt von
-/// 76 Hz (der Pegel schwankt dort um rund 40 %), darüber liegt ein rauer, dichter Belag bis in die Höhen.
-/// Das Schnarren ist ein weicher Pegeltakt, kein Zerhacken: kein Klick, keine metallischen Pfeiftöne.
-const DEV_HZ: f32 = 76.2;
-struct Device { ph: f32, split: [Biquad; 2], split_hi: [Biquad; 2], noise: [Biquad; 2], rng: Rng, tone: [Biquad; 2], m: f32, smear: [Biquad; SMEAR.len()] }
+/// Stimmverzerrer: hörbar elektronisch, aber die Vokale behalten ihren Klang, damit jedes Wort verständlich bleibt.
+/// Jede Art hat ein leichtes Schnarren (Pegeltakt mit 76 Hz). Dazu je nach Art: A schnarrt deutlicher,
+/// B ist ein billiger Digitalchip, der grob abtastet (nur die Höhen über 2,5 kHz werden körnig, die Sprache
+/// darunter bleibt unberührt), C hat eine kurze Resonanz im Gehäuse (1,5 ms), die metallisch klingt.
+struct Device { ph: f32, smear: [Biquad; SMEAR.len()], hold: f32, n: u32, split: [Biquad; 2], line: [f32; DEV_LINE], w: usize, tone: [Biquad; 2], m: f32 }
 /// Allpass (RBJ): ändert nur die Phase, nicht den Klang
 fn allpass(f: f32, q: f32) -> Biquad {
     let w = TAU * f / FS;
@@ -150,47 +155,52 @@ fn allpass(f: f32, q: f32) -> Biquad {
 /// Verschmiert einzelne Stimmstöße (Knarren am Satzende) zeitlich, ohne den Klang zu ändern: sonst behielten
 /// sie trotz Verstellen ihre ursprüngliche Form
 const SMEAR: [f32; 4] = [80.0, 140.0, 230.0, 380.0];
+const SMEAR_Q: f32 = 0.8;
+const DEV_LINE: usize = 128;
+const DEV_HZ: f32 = 76.2;
+/// Tiefe des Schnarrens je Art (bei 100 % Stärke)
+const DEV_A: [f32; 3] = [0.35, 0.15, 0.15];
+/// Digitalchip: jeden fünften Wert halten (9,6 kHz), nur über dieser Grenze
+const HOLD_N: u32 = 5;
+const HOLD_SPLIT: f32 = 2500.0;
+/// Gehäuse: Rückwurf nach 72 Samples (1,5 ms)
+const COMB_D: usize = 72;
+const COMB_FB: f32 = 0.5;
 impl Device {
     fn new() -> Self {
-        Self { ph: 0.0, split: [Biquad::lowpass(FS, SPLIT_HZ), Biquad::lowpass(FS, SPLIT_HZ)], split_hi: [Biquad::lowpass(FS, SPLIT_HI_HZ), Biquad::lowpass(FS, SPLIT_HI_HZ)], noise: [Biquad::lowpass(FS, GRAIN_HZ), Biquad::lowpass(FS, GRAIN_HZ)],
-               rng: Rng(0x1234_5677), tone: [Biquad::default(); 2], m: -1.0, smear: SMEAR.map(|f| allpass(f, SMEAR_Q)) }
+        Self { ph: 0.0, smear: SMEAR.map(|f| allpass(f, SMEAR_Q)), hold: 0.0, n: 0, split: [Biquad::highpass(FS, HOLD_SPLIT), Biquad::highpass(FS, HOLD_SPLIT)],
+               line: [0.0; DEV_LINE], w: 0, tone: [Biquad::default(); 2], m: -1.0 }
     }
     #[inline]
-    fn run(&mut self, x: f32, m: f32) -> f32 {
+    fn run(&mut self, x: f32, m: f32, kind: u8) -> f32 {
+        let kind = (kind as usize).min(2);
+        let y = self.smear.iter_mut().fold(x, |v, f| f.run(v));
+        // Schnarren: leichter Pegeltakt
         self.ph += DEV_HZ / FS;
         if self.ph >= 1.0 { self.ph -= 1.0 }
-        // Pegeltakt: Tiefe a/(1-a), bei 70 % etwa 0,45
-        let a = DEV_A * m;
-        let y = self.smear.iter_mut().fold(x, |v, f| f.run(v));
-        let y = y * (1.0 - a + a * (TAU * self.ph).sin());
-        // Über 650 Hz wird die Stimme körnig: dort mit schmalem Rauschen multipliziert, so verschwimmen die
-        // Obertöne zu einem rauen Belag, der dem Klang der Stimme folgt. Darunter bleibt der tiefe Grundton.
-        // Über 2,5 kHz (Zischlaute, Konsonanten) fast ganz: dort bleibt nichts von der echten Stimme übrig.
-        let l0 = self.split[0].run(y);
-        let lo = self.split[1].run(l0);
-        let h0 = self.split_hi[0].run(y);
-        let mid = self.split_hi[1].run(h0) - lo;
-        let hi = y - lo - mid;
-        let n0 = self.noise[0].run(self.rng.next());
-        let n = self.noise[1].run(n0) * GRAIN_NORM;
-        // gleiche Leistung wie vorher, sonst fehlen dort ein paar dB
-        let grain = |b: f32, q: f32| { let q = q.min(1.0); let k = if q > 0.0 { (1.0 - (1.0 - q) * (1.0 - q)).sqrt() / q } else { 0.0 }; b * (1.0 - q) + b * n * q * k };
-        let y = lo + grain(mid, GRAIN * m) + grain(hi, GRAIN_HI * m);
-        // Klang des Geräts: etwas hohl um 1,2 kHz, hell und scharf um 3 kHz
-        if m != self.m { self.m = m; self.tone[0].set_peak(FS, 1200.0, 1.2, -4.0 * m); self.tone[1].set_peak(FS, 3000.0, 0.9, 6.0 * m); }
+        let a = DEV_A[kind] * m;
+        let mut y = y * (1.0 - a + a * (TAU * self.ph).sin());
+        if kind == 1 {
+            // Digitalchip: grob abgetastet und gehalten, ersetzt wird nur der Anteil über HOLD_SPLIT
+            if self.n == 0 { self.hold = y }
+            self.n = (self.n + 1) % HOLD_N;
+            let h0 = self.split[0].run(self.hold - y);
+            y += self.split[1].run(h0) * m.min(1.0);
+        }
+        if kind == 2 {
+            // Gehäuse: kurze Resonanz
+            let d = self.line[(self.w + DEV_LINE - COMB_D) % DEV_LINE];
+            y += d * COMB_FB * m;
+            self.line[self.w] = y;
+            self.w = (self.w + 1) % DEV_LINE;
+            y *= 1.0 - 0.5 * COMB_FB * m;
+        }
+        // Klang des Geräts: etwas hohl um 1,2 kHz, heller um 3 kHz
+        if m != self.m { self.m = m; self.tone[0].set_peak(FS, 1200.0, 1.2, -3.0 * m); self.tone[1].set_peak(FS, 3000.0, 0.9, 3.0 * m); }
         let t = self.tone[0].run(y);
         self.tone[1].run(t)
     }
 }
-const DEV_A: f32 = 0.44;
-const SMEAR_Q: f32 = 0.8;
-const SPLIT_HZ: f32 = 650.0;
-const GRAIN_HZ: f32 = 900.0;
-/// gleicht den Pegel des schmalen Rauschens auf 1 aus (Gleichverteilung, zwei Tiefpässe)
-const GRAIN_NORM: f32 = 6.5;
-const GRAIN: f32 = 0.55;
-const SPLIT_HI_HZ: f32 = 2500.0;
-const GRAIN_HI: f32 = 1.2;
 
 /// Rückwürfe in einer Straße: die Häuserwände gegenüber werfen den Schall hin und her (Abstände leicht
 /// unregelmäßig, sonst klingt es nach Metall), dazu ein später Rückwurf von einem entfernten Gebäude.
@@ -294,7 +304,7 @@ impl VoiceChain {
     pub fn run(&mut self, x: f32, open: bool) -> f32 {
         let p = self.p;
         let mut y = if p.shifts() { self.shift.run(x) } else { x };
-        if p.device > 0.0 { y = self.device.run(y, p.device); }
+        if p.device > 0.0 { y = self.device.run(y, p.device, p.device_kind); }
         self.open_env += ((open as u8 as f32) - self.open_env) * if open { 0.004 } else { 0.0012 };
         let mut rot = 0.0;
         if p.rotor > 0.0 || self.rot_gain > 1e-4 {

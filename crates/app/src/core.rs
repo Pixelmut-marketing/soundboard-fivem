@@ -453,7 +453,7 @@ impl Core {
             }
             Msg::ResetPreset(i) => {
                 if let Some(b) = self.cfg.presets.get(i).and_then(|p| p.builtin) {
-                    if let Some(d) = Preset::builtins().into_iter().nth(b as usize) { let key = self.cfg.presets[i].key; self.cfg.presets[i] = Preset { key, ..d } }
+                    if let Some(d) = Preset::builtin(b) { let key = self.cfg.presets[i].key; self.cfg.presets[i] = Preset { key, ..d } }
                     if i == self.cfg.preset { let p = self.params(); self.send(Cmd::Preset(p)) }
                     self.changed()
                 }

@@ -137,11 +137,13 @@ fn krimi_laesst_die_echte_stimme_nie_durch() {
     println!("krimi Flüstern: Übereinstimmung mit dem Original {r:.2}, Pegel {lvl:+.1} dB");
     assert!(r.abs() < 0.2, "Flüstern kommt unverändert durch: {r}");
     assert!(lvl > -9.0, "Flüstern verschluckt: {lvl}");
-    // auch mit Telefon und Verzerrer bleibt Flüstern hörbar und verstellt
-    let y = run_with(full, &x);
-    let (r, lvl) = (same(&x[s..e], &y[s..e]), lin_to_db(rms(&y[s..e]) / rms(&x[s..e])));
-    println!("krimi ganz, Flüstern: Übereinstimmung {r:.2}, Pegel {lvl:+.1} dB");
-    assert!(r.abs() < 0.2 && lvl > -9.0, "Flüstern mit ganzer Kette: {r} {lvl}");
+    // auch mit jeder Art Stimmverzerrer bleibt Flüstern hörbar und verstellt
+    for full in [full, VoiceParams::CRIME_DIGITAL, VoiceParams::CRIME_METAL] {
+        let y = run_with(full, &x);
+        let (r, lvl) = (same(&x[s..e], &y[s..e]), lin_to_db(rms(&y[s..e]) / rms(&x[s..e])));
+        println!("krimi ganz (Art {}), Flüstern: Übereinstimmung {r:.2}, Pegel {lvl:+.1} dB", full.device_kind);
+        assert!(r.abs() < 0.2 && lvl > -9.0, "Flüstern mit ganzer Kette: {r} {lvl}");
+    }
     // Wortanfänge: kurze Silben mit Pausen, keine einzige darf mit der echten Tonhöhe beginnen
     let mut x = vec![0f32; 0];
     for _ in 0..12 { x.extend(vowel(220.0, 0.18)); x.extend(vec![0.0; 9_600]); }
@@ -175,8 +177,8 @@ fn presets_sind_sauber() {
     // Alle Presets: endlich, hörbar, nicht übersteuert, still bei Stille (gemessen, wenn Pegelautomatik
     // und Verdichtung eingeschwungen sind)
     let x = vowel(130.0, 5.0);
-    for (n, p) in [("klar", VoiceParams::CLEAN), ("krimi", VoiceParams::CRIME), ("heller", VoiceParams::BRIGHT), ("dunkler", VoiceParams::DARK),
-                   ("megafon", VoiceParams::MEGAPHONE), ("funk", VoiceParams::RADIO), ("heli", VoiceParams::HELI)] {
+    for (n, p) in [("klar", VoiceParams::CLEAN), ("krimi", VoiceParams::CRIME), ("krimi digital", VoiceParams::CRIME_DIGITAL), ("krimi metall", VoiceParams::CRIME_METAL),
+                   ("heller", VoiceParams::BRIGHT), ("dunkler", VoiceParams::DARK), ("megafon", VoiceParams::MEGAPHONE), ("funk", VoiceParams::RADIO), ("heli", VoiceParams::HELI)] {
         let mut lev = Leveler::new(TARGET_LUFS);
         let mut c = VoiceChain::new();
         c.restart(p);
@@ -490,7 +492,7 @@ fn mischer_wechsel_ohne_knacken_und_grenze() {
     let (mut m, mut h) = mixer();
     let _ = h.cmd.push(Cmd::Settings(Settings { gate: false, reverb: 0.4, ..Default::default() }));
     let x = vowel(140.0, 12.0);
-    let ps = [VoiceParams::CRIME, VoiceParams::RADIO, VoiceParams::HELI, VoiceParams::CLEAN, VoiceParams::MEGAPHONE, VoiceParams::BRIGHT];
+    let ps = [VoiceParams::CRIME, VoiceParams::RADIO, VoiceParams::CRIME_DIGITAL, VoiceParams::HELI, VoiceParams::CLEAN, VoiceParams::CRIME_METAL, VoiceParams::MEGAPHONE, VoiceParams::BRIGHT];
     let mut all = Vec::new();
     for (b, c) in x.chunks_exact(256).enumerate() {
         if b % 350 == 100 { let _ = h.cmd.push(Cmd::Preset(ps[(b / 350) % ps.len()])); }
@@ -505,7 +507,8 @@ fn mischer_wechsel_ohne_knacken_und_grenze() {
 #[test]
 fn rechenlast() {
     let x = vowel(130.0, 20.0);
-    for (n, p) in [("klar", VoiceParams::CLEAN), ("krimi", VoiceParams::CRIME), ("megafon", VoiceParams::MEGAPHONE), ("funk", VoiceParams::RADIO), ("heli", VoiceParams::HELI)] {
+    for (n, p) in [("klar", VoiceParams::CLEAN), ("krimi", VoiceParams::CRIME), ("krimi digital", VoiceParams::CRIME_DIGITAL), ("krimi metall", VoiceParams::CRIME_METAL),
+                   ("megafon", VoiceParams::MEGAPHONE), ("funk", VoiceParams::RADIO), ("heli", VoiceParams::HELI)] {
         let (mut m, mut h) = mixer();
         let _ = h.cmd.push(Cmd::Settings(Settings { reverb: 0.3, ..Default::default() }));
         let _ = h.cmd.push(Cmd::Preset(p));
@@ -531,7 +534,7 @@ fn klar_bleibt_klar_nach_allen_effekten() {
     let run = |cycle: bool| {
         let (mut m, mut h) = mixer();
         let _ = h.cmd.push(Cmd::Settings(Settings::default()));
-        let ps = [VoiceParams::CRIME, VoiceParams::BRIGHT, VoiceParams::DARK, VoiceParams::MEGAPHONE, VoiceParams::RADIO, VoiceParams::HELI, VoiceParams::CLEAN];
+        let ps = [VoiceParams::CRIME, VoiceParams::CRIME_DIGITAL, VoiceParams::CRIME_METAL, VoiceParams::BRIGHT, VoiceParams::DARK, VoiceParams::MEGAPHONE, VoiceParams::RADIO, VoiceParams::HELI, VoiceParams::CLEAN];
         let mut out = Vec::new();
         for (b, c) in x.chunks_exact(240).enumerate() {
             // alle 0,6 s ein anderes Preset, ab 4,2 s wieder Klar
@@ -937,7 +940,7 @@ fn jeder_regler_wirkt() {
         ("Trichter", 0.0, 1.0, |p, v| p.horn = v),
     ];
     let mut weak = Vec::new();
-    for (name, base) in [("Krimi", VoiceParams::CRIME), ("Heller", VoiceParams::BRIGHT), ("Dunkler", VoiceParams::DARK),
+    for (name, base) in [("Krimi", VoiceParams::CRIME), ("Krimi Digital", VoiceParams::CRIME_DIGITAL), ("Krimi Metall", VoiceParams::CRIME_METAL), ("Heller", VoiceParams::BRIGHT), ("Dunkler", VoiceParams::DARK),
                          ("Megafon", VoiceParams::MEGAPHONE), ("Funkgerät", VoiceParams::RADIO), ("Helikopter", VoiceParams::HELI)] {
         for (label, lo, hi, set) in sliders {
             if label == "Verdichtung" { continue }
