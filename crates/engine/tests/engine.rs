@@ -151,12 +151,18 @@ fn krimi_laesst_die_echte_stimme_nie_durch() {
         let s = k * (8_640 + 9_600);
         let seg = &y[s..s + 2_400];
         // Anteil der echten Tonhöhe (220 Hz) gegen die verschobene in den ersten 50 ms. Nur Teiltöne, die
-        // nicht zusammenfallen: bei einer Quinte tiefer wäre der dritte verschobene der zweite echte.
+        // nicht zusammenfallen: bei einer Quinte tiefer wäre der dritte verschobene der zweite echte, bei einer
+        // Quarte der vierte verschobene der dritte echte. Darum je zwei Teiltöne, die keinem der anderen nahe sind.
         let m = (p.pitch / 12.0).exp2();
-        let real = |x: &[f32]| tone(x, 220.0) + tone(x, 660.0);
-        let moved = |x: &[f32]| tone(x, 220.0 * m) + tone(x, 440.0 * m);
-        let (real, moved, st) = (real(seg), moved(seg), &y[s + 4_800..s + 7_200]);
-        let steady = lin_to_db((tone(st, 220.0) + tone(st, 660.0)) / (tone(st, 220.0 * m) + tone(st, 440.0 * m)));
+        let apart = |f: f32, g: f32| (1..=8).all(|j| ((j as f32 * g) / f - 1.0).abs() > 0.04);
+        let rp: Vec<f32> = (1..=4).map(|k| k as f32 * 220.0).filter(|&f| apart(f, 220.0 * m)).take(2).collect();
+        let mp: Vec<f32> = (1..=4).map(|k| k as f32 * 220.0 * m).filter(|&f| apart(f, 220.0)).take(2).collect();
+        assert_eq!((rp.len(), mp.len()), (2, 2));
+        let real = |x: &[f32]| rp.iter().map(|&f| tone(x, f)).sum::<f32>();
+        let moved = |x: &[f32]| mp.iter().map(|&f| tone(x, f)).sum::<f32>();
+        let st = &y[s + 4_800..s + 7_200];
+        let steady = lin_to_db(real(st) / moved(st).max(1e-9));
+        let (real, moved) = (real(seg), moved(seg));
         println!("  Silbe {k}: {:+.1} dB, später {steady:+.1} dB", lin_to_db(real / moved.max(1e-9)));
         worst = worst.max(lin_to_db(real / moved.max(1e-9)));
     }

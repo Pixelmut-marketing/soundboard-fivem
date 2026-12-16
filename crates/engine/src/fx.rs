@@ -40,10 +40,10 @@ pub struct VoiceParams {
 
 impl VoiceParams {
     pub const CLEAN: Self = Self { pitch: 0.0, formant: 0.0, low_cut: 0.0, high_cut: 0.0, drive: 0.0, presence: 0.0, noise: 0.0, squelch: 0.0, rotor: 0.0, compress: 0.0, gain_db: 0.0, body: 0.0, horn: 0.0, space: 0.0, mask: 0.0, device: 0.0 };
-    /// Erpresser am Telefon wie im Film: tief, rau, durch einen Stimmverzerrer und die Telefonleitung.
+    /// Erpresser mit Stimmverzerrer, nach einer Klangvorlage: tief und voll, schnarrt im festen Takt, rau und körnig darüber.
     /// Lückenlos verstellt, auch beim Flüstern kommt nie die echte Stimme durch.
-    pub const CRIME: Self = Self { pitch: -7.0, formant: -4.0, low_cut: 260.0, high_cut: 3600.0, drive: 0.3, presence: 0.35, compress: 0.7, body: 0.25,
-        gain_db: 1.0, mask: 1.0, device: 0.7, ..Self::CLEAN };
+    pub const CRIME: Self = Self { pitch: -5.0, formant: -3.0, low_cut: 0.0, high_cut: 9000.0, drive: 0.35, presence: 0.0, compress: 0.85, body: 0.3,
+        gain_db: 0.0, mask: 1.0, device: 0.7, ..Self::CLEAN };
     pub const BRIGHT: Self = Self { pitch: 4.0, formant: 2.0, ..Self::CLEAN };
     /// Dieselbe Person, nur tiefer und voller: Klangfarbe kaum verschoben, dafür Brustton
     pub const DARK: Self = Self { pitch: -3.0, formant: -1.0, body: 0.4, compress: 0.7, gain_db: -3.0, ..Self::CLEAN };
@@ -134,31 +134,50 @@ impl Rotor {
     }
 }
 
-/// Stimmverzerrer wie aus Entführer-Telefonaten im Film. Ein billiger Digitalchip tastet grob mit 8 kHz ab
-/// und hält jeden Wert, ohne zu glätten: Zischlaute werden körnig und metallisch. Ein Ringmodulator mit 52 Hz
-/// lässt die Stimme schnarren, eine kleine Blechresonanz (2,2 ms) gibt den Klang des Geräts.
-const DEV_LINE: usize = 128;
-struct Device { hold: f32, n: u8, ph: f32, line: [f32; DEV_LINE], w: usize }
+/// Stimmverzerrer, nach einer Vorlage vermessen und nachgebaut: Die Stimme schnarrt in einem festen Takt von
+/// 76 Hz (der Pegel schwankt dort um rund 40 %), darüber liegt ein rauer, dichter Belag bis in die Höhen.
+/// Das Schnarren ist ein weicher Pegeltakt, kein Zerhacken: kein Klick, keine metallischen Pfeiftöne.
+const DEV_HZ: f32 = 76.2;
+struct Device { ph: f32, split: [Biquad; 2], split_hi: [Biquad; 2], noise: [Biquad; 2], rng: Rng, tone: [Biquad; 2], m: f32 }
 impl Device {
-    fn new() -> Self { Self { hold: 0.0, n: 0, ph: 0.0, line: [0.0; DEV_LINE], w: 0 } }
+    fn new() -> Self {
+        Self { ph: 0.0, split: [Biquad::lowpass(FS, SPLIT_HZ), Biquad::lowpass(FS, SPLIT_HZ)], split_hi: [Biquad::lowpass(FS, SPLIT_HI_HZ), Biquad::lowpass(FS, SPLIT_HI_HZ)], noise: [Biquad::lowpass(FS, GRAIN_HZ), Biquad::lowpass(FS, GRAIN_HZ)],
+               rng: Rng(0x1234_5677), tone: [Biquad::default(); 2], m: -1.0 }
+    }
     #[inline]
     fn run(&mut self, x: f32, m: f32) -> f32 {
-        // Über 70 % (Krimi) wird das Gerät noch deutlich billiger: gröber, schnarrender, blecherner
-        let e = (m - 0.7).max(0.0).powi(2);
-        if self.n == 0 { self.hold = x }
-        self.n = (self.n + 1) % 6;
-        let z = x + (self.hold - x) * (0.7 * m + 2.0 * e).min(1.0);
-        self.ph += 52.0 / FS;
+        self.ph += DEV_HZ / FS;
         if self.ph >= 1.0 { self.ph -= 1.0 }
-        let a = 0.22 * m + 1.5 * e;
-        let z = z * (1.0 - a + a * (TAU * self.ph).sin());
-        let d = self.line[(self.w + DEV_LINE - 106) % DEV_LINE];
-        let y = z + d * (0.3 * m + 1.2 * e);
-        self.line[self.w] = y;
-        self.w = (self.w + 1) % DEV_LINE;
-        y * (1.0 - 0.15 * m)
+        // Pegeltakt: Tiefe a/(1-a), bei 70 % etwa 0,45
+        let a = DEV_A * m;
+        let y = x * (1.0 - a + a * (TAU * self.ph).sin());
+        // Über 650 Hz wird die Stimme körnig: dort mit schmalem Rauschen multipliziert, so verschwimmen die
+        // Obertöne zu einem rauen Belag, der dem Klang der Stimme folgt. Darunter bleibt der tiefe Grundton.
+        // Über 2,5 kHz (Zischlaute, Konsonanten) fast ganz: dort bleibt nichts von der echten Stimme übrig.
+        let l0 = self.split[0].run(y);
+        let lo = self.split[1].run(l0);
+        let h0 = self.split_hi[0].run(y);
+        let mid = self.split_hi[1].run(h0) - lo;
+        let hi = y - lo - mid;
+        let n0 = self.noise[0].run(self.rng.next());
+        let n = self.noise[1].run(n0) * GRAIN_NORM;
+        // gleiche Leistung wie vorher, sonst fehlen dort ein paar dB
+        let grain = |b: f32, q: f32| { let q = q.min(1.0); let k = if q > 0.0 { (1.0 - (1.0 - q) * (1.0 - q)).sqrt() / q } else { 0.0 }; b * (1.0 - q) + b * n * q * k };
+        let y = lo + grain(mid, GRAIN * m) + grain(hi, GRAIN_HI * m);
+        // Klang des Geräts: etwas hohl um 1,2 kHz, hell und scharf um 3 kHz
+        if m != self.m { self.m = m; self.tone[0].set_peak(FS, 1200.0, 1.2, -4.0 * m); self.tone[1].set_peak(FS, 3000.0, 0.9, 6.0 * m); }
+        let t = self.tone[0].run(y);
+        self.tone[1].run(t)
     }
 }
+const DEV_A: f32 = 0.44;
+const SPLIT_HZ: f32 = 650.0;
+const GRAIN_HZ: f32 = 900.0;
+/// gleicht den Pegel des schmalen Rauschens auf 1 aus (Gleichverteilung, zwei Tiefpässe)
+const GRAIN_NORM: f32 = 6.5;
+const GRAIN: f32 = 0.55;
+const SPLIT_HI_HZ: f32 = 2500.0;
+const GRAIN_HI: f32 = 1.2;
 
 /// Rückwürfe in einer Straße: die Häuserwände gegenüber werfen den Schall hin und her (Abstände leicht
 /// unregelmäßig, sonst klingt es nach Metall), dazu ein später Rückwurf von einem entfernten Gebäude.

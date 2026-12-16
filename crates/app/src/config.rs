@@ -63,7 +63,9 @@ pub struct Config {
 /// 2: Stimmen neu abgestimmt, Links ohne Übersteuern eingelesen
 /// 3: Takt-Ausgleich läuft automatisch, eine Messung ist nur noch Feinkorrektur
 /// 4: Megafon wieder wie in 0.1.1, dazu Hall im Freien; Klar ist „Ohne Effekt“ und hat keine eigenen Einstellungen mehr
-pub const VERSION: u32 = 5;
+/// 5: Musik macht in den Mitten Platz, Brustton und Verdichtung umgerechnet
+/// 6: Krimi nach einer Klangvorlage ganz neu gebaut; die alten Krimi-Werte passen nicht mehr dazu
+pub const VERSION: u32 = 6;
 impl Default for Config {
     fn default() -> Self {
         let s = Settings::default();
@@ -111,6 +113,11 @@ impl Config {
                 if x.body == b { x.body = n.body }
                 if x.gain_db == g { x.gain_db = n.gain_db }
             }
+        }
+        // Krimi ist ein anderer Klang geworden (voller statt Telefon, Schnarren statt Zerhacken): ganz neu, Taste bleibt
+        if self.version < 6 {
+            let fresh = Preset::builtins();
+            for x in self.presets.iter_mut().filter(|x| x.builtin == Some(1)) { *x = Preset { key: x.key, ..fresh[1].clone() } }
         }
         self.version = VERSION;
     }
@@ -203,6 +210,19 @@ mod tests {
         assert_eq!(VoiceParams::MEGAPHONE.horn, 0.0);
         assert!(c.duck, "Musik macht beim Update Platz für die Stimme");
         assert_eq!(c.presets[1].body, VoiceParams::CRIME.body, "Brustton auf die neue Wirkung umgerechnet");
+    }
+    #[test]
+    fn krimi_wird_beim_update_neu() {
+        let root = std::env::temp_dir().join("sb-config-upgrade-6");
+        let _ = fs::remove_dir_all(&root);
+        for d in ["sounds", "songs"] { fs::create_dir_all(root.join(d)).unwrap(); }
+        let p = Paths { root };
+        // Stand von 0.1.6: alter Krimi mit Taste, eigene Stimme bleibt unberührt
+        fs::write(p.config(), r#"{"version":5,"presets":[{"name":"Klar","builtin":0},{"name":"Krimi","builtin":1,"pitch":-7.0,"low_cut":260.0,"high_cut":3600.0,"mask":1.0,"device":0.7,"key":{"vk":118}},
+            {"name":"Meine","pitch":-3.0,"device":0.5}]}"#).unwrap();
+        let c = Config::load(&p);
+        assert_eq!((c.presets[1].params(), c.presets[1].key.map(|k| k.vk)), (VoiceParams::CRIME, Some(118)));
+        assert_eq!((c.presets[2].pitch, c.presets[2].device), (-3.0, 0.5));
     }
     #[test]
     fn stand_0_1_2_behaelt_titel_und_stimmen() {
