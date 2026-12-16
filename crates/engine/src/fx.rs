@@ -42,7 +42,7 @@ impl VoiceParams {
     pub const CLEAN: Self = Self { pitch: 0.0, formant: 0.0, low_cut: 0.0, high_cut: 0.0, drive: 0.0, presence: 0.0, noise: 0.0, squelch: 0.0, rotor: 0.0, compress: 0.0, gain_db: 0.0, body: 0.0, horn: 0.0, space: 0.0, mask: 0.0, device: 0.0 };
     /// Erpresser mit Stimmverzerrer, nach einer Klangvorlage: tief und voll, schnarrt im festen Takt, rau und körnig darüber.
     /// Lückenlos verstellt, auch beim Flüstern kommt nie die echte Stimme durch.
-    pub const CRIME: Self = Self { pitch: -5.0, formant: -3.0, low_cut: 0.0, high_cut: 9000.0, drive: 0.35, presence: 0.0, compress: 0.85, body: 0.3,
+    pub const CRIME: Self = Self { pitch: -5.0, formant: -3.0, low_cut: 0.0, high_cut: 9000.0, drive: 0.15, presence: 0.0, compress: 0.5, body: 0.2,
         gain_db: 0.0, mask: 1.0, device: 0.7, ..Self::CLEAN };
     pub const BRIGHT: Self = Self { pitch: 4.0, formant: 2.0, ..Self::CLEAN };
     /// Dieselbe Person, nur tiefer und voller: Klangfarbe kaum verschoben, dafür Brustton
@@ -138,11 +138,22 @@ impl Rotor {
 /// 76 Hz (der Pegel schwankt dort um rund 40 %), darüber liegt ein rauer, dichter Belag bis in die Höhen.
 /// Das Schnarren ist ein weicher Pegeltakt, kein Zerhacken: kein Klick, keine metallischen Pfeiftöne.
 const DEV_HZ: f32 = 76.2;
-struct Device { ph: f32, split: [Biquad; 2], split_hi: [Biquad; 2], noise: [Biquad; 2], rng: Rng, tone: [Biquad; 2], m: f32 }
+struct Device { ph: f32, split: [Biquad; 2], split_hi: [Biquad; 2], noise: [Biquad; 2], rng: Rng, tone: [Biquad; 2], m: f32, smear: [Biquad; SMEAR.len()] }
+/// Allpass (RBJ): ändert nur die Phase, nicht den Klang
+fn allpass(f: f32, q: f32) -> Biquad {
+    let w = TAU * f / FS;
+    let (s, c) = w.sin_cos();
+    let al = s / (2.0 * q);
+    let k = 1.0 / (1.0 + al);
+    Biquad::raw([(1.0 - al) * k, -2.0 * c * k, 1.0], [-2.0 * c * k, (1.0 - al) * k])
+}
+/// Verschmiert einzelne Stimmstöße (Knarren am Satzende) zeitlich, ohne den Klang zu ändern: sonst behielten
+/// sie trotz Verstellen ihre ursprüngliche Form
+const SMEAR: [f32; 4] = [80.0, 140.0, 230.0, 380.0];
 impl Device {
     fn new() -> Self {
         Self { ph: 0.0, split: [Biquad::lowpass(FS, SPLIT_HZ), Biquad::lowpass(FS, SPLIT_HZ)], split_hi: [Biquad::lowpass(FS, SPLIT_HI_HZ), Biquad::lowpass(FS, SPLIT_HI_HZ)], noise: [Biquad::lowpass(FS, GRAIN_HZ), Biquad::lowpass(FS, GRAIN_HZ)],
-               rng: Rng(0x1234_5677), tone: [Biquad::default(); 2], m: -1.0 }
+               rng: Rng(0x1234_5677), tone: [Biquad::default(); 2], m: -1.0, smear: SMEAR.map(|f| allpass(f, SMEAR_Q)) }
     }
     #[inline]
     fn run(&mut self, x: f32, m: f32) -> f32 {
@@ -150,7 +161,8 @@ impl Device {
         if self.ph >= 1.0 { self.ph -= 1.0 }
         // Pegeltakt: Tiefe a/(1-a), bei 70 % etwa 0,45
         let a = DEV_A * m;
-        let y = x * (1.0 - a + a * (TAU * self.ph).sin());
+        let y = self.smear.iter_mut().fold(x, |v, f| f.run(v));
+        let y = y * (1.0 - a + a * (TAU * self.ph).sin());
         // Über 650 Hz wird die Stimme körnig: dort mit schmalem Rauschen multipliziert, so verschwimmen die
         // Obertöne zu einem rauen Belag, der dem Klang der Stimme folgt. Darunter bleibt der tiefe Grundton.
         // Über 2,5 kHz (Zischlaute, Konsonanten) fast ganz: dort bleibt nichts von der echten Stimme übrig.
@@ -171,6 +183,7 @@ impl Device {
     }
 }
 const DEV_A: f32 = 0.44;
+const SMEAR_Q: f32 = 0.8;
 const SPLIT_HZ: f32 = 650.0;
 const GRAIN_HZ: f32 = 900.0;
 /// gleicht den Pegel des schmalen Rauschens auf 1 aus (Gleichverteilung, zwei Tiefpässe)

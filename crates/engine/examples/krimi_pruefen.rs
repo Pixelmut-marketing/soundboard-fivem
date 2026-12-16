@@ -97,7 +97,11 @@ fn main() {
                     // unverändert durchgereicht? Ausgang deckt sich mit dem Eingang
                     let (mut cc, mut aa, mut bb) = (0f32, 0f32, 0f32);
                     for i in s..s + F { cc += x[i] * y[i]; aa += x[i] * x[i]; bb += y[i] * y[i]; }
-                    if cc / (aa * bb).sqrt().max(1e-9) > 0.6 { same += 1; }
+                    if cc / (aa * bb).sqrt().max(1e-9) > 0.6 {
+                        same += 1;
+                        // Wo und wie laut (gegen die lauteste Stelle), damit man nachhören kann, was durchkam
+                        if std::env::var_os("KRIMI_ZEIGEN").is_some() { println!("   unverändert bei {:.2}s, {:.0} dB, r {:.2}", s as f32 / FS, 10.0 * (e / peak).log10(), cc / (aa * bb).sqrt().max(1e-9)); }
+                    }
                 }
             }
         }
