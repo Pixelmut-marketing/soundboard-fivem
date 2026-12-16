@@ -522,7 +522,7 @@ export component AppWindow inherits Window {
                 Switch { text: "Musik macht Platz, wenn ich spreche"; on: root.mix.duck; toggled => { root.toggle("duck"); } }
                 // Im kleinsten Fenster ist dafür kein Platz; dieselbe Anleitung steht auch unter Einrichten
                 if root.height >= 700px: Txt { width: 100%; color: T.faint; font-size: 12px; wrap: word-wrap;
-                    text: "Damit FiveM die Musik nicht als Störgeräusch wegfiltert, einmal in die Konsole (F8): voice_enableNoiseSuppression false"; }
+                    text: "Damit FiveM die Musik nicht als Störgeräusch wegfiltert: im FiveM-Hauptmenü unter Einstellungen die Rauschunterdrückung im Sprachchat ausschalten."; }
             }
         }
     }
@@ -670,7 +670,7 @@ export component AppWindow inherits Window {
                 }
                 Step {
                     n: 7; title: "Im Spiel";
-                    info: "Wähle in FiveM als Mikrofon „CABLE Output“. Für Musik gibst du einmal in der Konsole (F8) „voice_enableNoiseSuppression false“ und dann „voice_inBitrate 128000“ ein. Sonst hält FiveM die Musik für Störgeräusch, filtert sie weg und sendet sie in schlechter Qualität. Deine Stimme bleibt trotzdem sauber, das übernimmt Decoy. Halte wie gewohnt die Sprechtaste.";
+                    info: "Wähle in FiveM als Mikrofon „CABLE Output“. Für Musik schaltest du im FiveM-Hauptmenü (vor dem Verbinden) unter Einstellungen die Rauschunterdrückung im Sprachchat aus („Voice chat noise suppression“). Sonst hält FiveM die Musik für Störgeräusch und filtert sie weg. Deine Stimme bleibt trotzdem sauber, das übernimmt Decoy. Halte wie gewohnt die Sprechtaste.";
                 }
                 Step {
                     n: 8; title: "Stream Deck"; state: root.setup.deck-old ? "Update da" : root.setup.deck ? "installiert" : ""; ok: root.setup.deck && !root.setup.deck-old;
