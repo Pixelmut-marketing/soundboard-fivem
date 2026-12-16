@@ -9,6 +9,10 @@
 //!   Pegel gelernt wird. Leiser Sprechen und Flüstern bleiben darüber.
 //! - Gleichmäßiges Rauschen öffnet nicht: Stimme hebt sich immer vom Raumrauschen ab.
 //!
+//! Weg vom Mikrofon (Kopf gedreht, in den Raum gesprochen) wird RNNoise unsicher: Es meldet kaum Sprache und
+//! schneidet Teile der Stimme heraus, das klingt blubbernd und blechern. Deshalb öffnet auch der Stimmton im
+//! Tiefen, der bleibt auf Abstand deutlich, und RNNoise senkt nie tiefer als 16 dB ab, solange gesprochen wird.
+//!
 //! Keine zusätzliche Wartezeit: Die Laufzeit (20 ms) ist das, was RNNoise selbst braucht (10 ms Block
 //! sammeln, 10 ms Überlappung). Diese 20 ms Vorsprung des Eingangs nutzen alle Prüfungen: Ein Stoß ist
 //! erkannt und stumm, bevor er am Ausgang wäre.
@@ -70,8 +74,27 @@ const MAX_SUB: u32 = 300;
 const CONFIRM: u32 = 10;
 /// So viele Millisekunden zurück wird dann wieder freigegeben (alles, was noch nicht gespielt ist)
 const PRE: usize = 18;
-/// Während gesprochen wird, ist ein Stoß höchstens halb so laut wie die Stimme (-3 dB) statt ganz weg
-const DUCK: f32 = 0.5;
+/// Während gesprochen wird, zählt nur ein Stoß, der lauter ist als die lautesten Stellen der Stimme gerade eben;
+/// er wird auf deren Pegel gedrückt. Leisere Stöße gehen in der Stimme unter, und Wortanfänge (t, k, p) bleiben heil.
+/// Die lautesten Stellen klingen so schnell ab (10 dB je Sekunde, Energie je Millisekunde)
+const PEAK_FALL: f32 = 0.9977;
+/// In einer kurzen Pause (150 bis 350 ms, das Mikrofon ist noch offen) wird ein Stoß auf ein Zehntel davon
+/// gedrückt statt ganz weggenommen: Fängt dort das nächste Wort an, klingt es kurz gedämpft, wird aber nie verschluckt
+const PAUSE_CAP: f32 = 0.1;
+/// Höchstens so tief senkt RNNoise ab, solange gesprochen wird (-16 dB): Tiefer entstehen bei leiser, halliger
+/// Stimme Löcher, die als Blubbern und Zwitschern zu hören sind. Raumrauschen bleibt so weit unter der Stimme.
+const FLOOR_MIX: f32 = 0.3;
+/// Versatz von RNNoise in Samples: Ausgang gegenüber Eingang
+const DRY: usize = LATENCY - 1;
+/// Stimmton im Tiefen: Prüffenster 20 ms, Grundton 66 bis 500 Hz (auf 8 kHz)
+const PW: usize = 160;
+const PT: usize = 120;
+const PMIN: usize = 16;
+const PBUF: usize = 512;
+/// so tief muss die normierte Differenz sinken (deutlich periodisch)
+const PITCHED: f32 = 0.4;
+/// und so viele Nulldurchgänge je Periode: Stimme hat Obertöne, ein nachklingender Tisch schwingt als reiner Ton
+const PRICH: f32 = 3.0;
 
 pub struct Denoiser {
     st: Box<DenoiseState<'static>>,
@@ -88,6 +111,44 @@ pub struct Denoiser {
     imp: Box<Impact>,
     /// Pegel der eigenen Stimme (Energie je Sample) und aus wie vielen Blöcken er gelernt ist
     own: f32, learned: u32,
+    /// Stimmton im Tiefen und wie viele Blöcke am Stück
+    pitch: Box<Pitch>, pitched: u32,
+    /// Eingang, um RNNoise nie tiefer als FLOOR_MIX absenken zu lassen
+    dry: Box<[f32; 1024]>, dn: usize,
+}
+
+/// Stimmton im Tiefen (80 Hz bis 1 kHz). Auch weit weg vom Mikrofon und mit viel Raum bleibt eine Stimme dort
+/// deutlich periodisch, Lüfter- und Raumrauschen nicht.
+struct Pitch { hp: Biquad, lp1: Biquad, lp2: Biquad, dec: u32, buf: [f32; PBUF], n: usize }
+impl Pitch {
+    fn new() -> Self { Self { hp: Biquad::highpass(FS, 80.0), lp1: Biquad::lowpass(FS, 1000.0), lp2: Biquad::lowpass(FS, 1000.0), dec: 0, buf: [0.0; PBUF], n: 0 } }
+    #[inline]
+    fn feed(&mut self, v: f32) {
+        let y = self.lp2.run(self.lp1.run(self.hp.run(v)));
+        self.dec += 1;
+        if self.dec == 6 { self.dec = 0; self.buf[self.n % PBUF] = y; self.n += 1; }
+    }
+    /// Sind die letzten 20 ms stimmhaft (wie YIN, dazu Obertöne)?
+    fn voiced(&self) -> bool {
+        if self.n < PW + PT { return false }
+        let x = |i: usize| self.buf[(self.n - PW - PT + i) % PBUF];
+        let mut sum = 0.0;
+        let mut nd = [1f32; PT + 1];
+        for t in 1..=PT {
+            let d: f32 = (0..PW).map(|i| { let a = x(PT + i) - x(PT + i - t); a * a }).sum();
+            sum += d;
+            nd[t] = d * t as f32 / sum.max(1e-9);
+        }
+        let Some(mut at) = (PMIN..=PT).find(|&t| nd[t] < PITCHED) else { return false };
+        while at < PT && nd[at + 1] < nd[at] { at += 1 }
+        let th = 0.3 * ((0..PW).map(|i| x(PT + i) * x(PT + i)).sum::<f32>() / PW as f32).sqrt();
+        let (mut zc, mut up) = (0, x(PT) >= 0.0);
+        for i in 1..PW {
+            let v = x(PT + i);
+            if up && v < -th { up = false; zc += 1 } else if !up && v > th { up = true; zc += 1 }
+        }
+        zc as f32 * at as f32 / PW as f32 >= PRICH
+    }
 }
 
 /// Stoßsperre: Energie je Millisekunde am Eingang und daraus je Millisekunde, wie viel durchdarf
@@ -110,13 +171,15 @@ struct Impact {
     cap: f32,
     /// Pegel der eigenen Stimme (Energie je Sample) und Blöcke seit der letzten Stimme
     voice: f32, quiet: u32,
+    /// lauteste Stellen der eigenen Stimme gerade eben (Energie je Millisekunde)
+    peak: f32,
     g: f32,
 }
 
 impl Impact {
     fn new() -> Self {
         Self { acc: 0.0, k: 0, n: 0, vhp: Biquad::highpass(FS, 700.0), vlp1: Biquad::lowpass(FS, 3500.0), vlp2: Biquad::lowpass(FS, 3500.0), dec: 0, vbuf: [0.0; VBUF], vn: 0, voiced: 0, e: [0.0; RING], pass: [1.0; RING], on: false, since: 0, vmin: 0.0, vref: 0.0, base: 0.0, wref: 0.0, wait: 0, t1: 0, t2: 0,
-               cap: 0.0, voice: 0.0, quiet: u32::MAX / 2, g: 1.0 }
+               cap: 0.0, voice: 0.0, quiet: u32::MAX / 2, peak: 0.0, g: 1.0 }
     }
     fn at(&self, back: usize) -> f32 { self.e[(self.n + RING - 1 - back) % RING] }
     fn mean(&self, from: usize, to: usize) -> f32 { (from..=to).map(|b| self.at(b)).sum::<f32>() / (to - from + 1) as f32 }
@@ -133,15 +196,19 @@ impl Impact {
         let bg = self.max(3, 14).max(floor.max(SOFT_MIN / 16.0));
         // Pegel über 20 ms: mindestens eine ganze Grundtonperiode, sonst schwankt er bei tiefen Stimmen von Puls zu Puls
         let e10 = self.mean(0, 19);
+        // gerade gesprochen und Mikrofon noch offen (Haltezeit)
         let speaking = self.quiet < 15;
+        let recent = self.quiet < HOLD;
+        self.peak *= PEAK_FALL;
+        if speaking && !self.on { self.peak = self.peak.max(e) }
         // Ein weiterer Schlag in ein Nachklingen hinein ist deutlich lauter als alles in den 12 ms davor. Stimme nicht:
         // jede Grundtonperiode (2,5 bis 12 ms) ist etwa so laut wie die vorige.
         let rehit = e > REJUMP * self.max(1, 12) && e > JUMP * floor.max(SOFT_MIN / 16.0);
-        if !self.on && e > JUMP * bg {
+        if !self.on && e > JUMP * bg && (!speaking || e > self.peak) {
             self.on = true; self.since = 0; self.base = self.mean(3, 14).max(floor); self.voiced = 0;
             self.t1 = 0; self.t2 = self.n;
-            // gerade gesprochen: auf die Stimme begrenzen, sonst ganz weg
-            self.cap = if speaking { self.voice.max(bg) * DUCK } else { 0.0 };
+            // gerade gesprochen: auf die lautesten Stellen der Stimme begrenzen, sonst ganz weg
+            self.cap = if recent { self.peak.max(self.voice).max(bg) * if speaking { 1.0 } else { PAUSE_CAP } } else { 0.0 };
             // schon kurz vor dem Einsatz zu
             if self.cap == 0.0 { for b in 1..3 { let i = (self.n - 1 - b) % RING; self.pass[i] = 0.0; } }
         } else if self.on && rehit && self.n - self.t2 <= 2 {
@@ -181,7 +248,8 @@ impl Impact {
             }
         }
         let i = (self.n - 1) % RING;
-        self.pass[i] = if !self.on { 1.0 } else if self.cap > 0.0 { (self.cap / e.max(1e-9)).sqrt().min(1.0) } else { 0.0 };
+        // gedrückt zählt immer als Stoß (unter 0,99), damit RNNoise sein Nachklingen nicht für Stimme hält
+        self.pass[i] = if !self.on { 1.0 } else if self.cap > 0.0 { (self.cap / e.max(1e-9)).sqrt().min(0.98) } else { 0.0 };
     }
     /// Ein Eingangssample für die Stimmton-Prüfung
     #[inline]
@@ -227,7 +295,8 @@ impl Impact {
     /// Wie viel von der Millisekunde, die gerade am Ausgang ist, durchdarf (geglättet)
     fn gain(&mut self) -> f32 {
         let t = if self.n >= LOOK { self.pass[(self.n - LOOK) % RING] } else { 1.0 };
-        self.g += (t - self.g) * if t < self.g { 0.06 } else { 0.02 };
+        // mitten im Reden langsamer wieder auf (5 ms), sonst flattert die Stimme von Millisekunde zu Millisekunde
+        self.g += (t - self.g) * if t < self.g { 0.06 } else if self.cap > 0.0 { 0.004 } else { 0.02 };
         self.g
     }
     /// Fällt eine der Millisekunden (so weit zurück) in einen gesperrten oder gedämpften Stoß
@@ -237,9 +306,13 @@ impl Impact {
 impl Denoiser {
     pub fn new() -> Self {
         Self { st: DenoiseState::new(), inb: Box::new([0.0; FRAME]), out: Box::new([0.0; FRAME]), pos: 0,
-               last: 0.0, hold: 0, open: false, gain: 0.0, warm: false, vad: 0.0, floor: -1.0, soft: 0, imp: Box::new(Impact::new()), own: 0.0, learned: 0 }
+               last: 0.0, hold: 0, open: false, gain: 0.0, warm: false, vad: 0.0, floor: -1.0, soft: 0, imp: Box::new(Impact::new()), own: 0.0, learned: 0,
+               pitch: Box::new(Pitch::new()), pitched: 0, dry: Box::new([0.0; 1024]), dn: 0 }
     }
     pub fn is_open(&self) -> bool { self.open }
+    /// Für Prüfstände: Stoßsperre aktiv, wie viel sie gerade durchlässt, gelernter Pegel der eigenen Stimme
+    #[doc(hidden)]
+    pub fn diag(&self) -> (bool, f32, f32) { (self.imp.on, self.imp.g, self.own) }
 
     fn frame(&mut self) {
         let p = self.st.process_frame(&mut self.out[..], &self.inb[..]);
@@ -272,7 +345,10 @@ impl Denoiser {
         let known = self.learned >= LEARN;
         let near = !known || e_in > self.own * if self.open { NEAR_HOLD } else { NEAR };
         let near_soft = !known || e_in > self.own * NEAR_SOFT;
-        let voice = !hit && ((loud && near && (sure || b >= 0.95 || (self.open && b >= 0.5))) || (whisper && near_soft));
+        // Stimmton im Tiefen, 20 ms am Stück: Stimme auch dort, wo RNNoise auf Abstand unsicher wird
+        self.pitched = if self.pitch.voiced() { self.pitched + 1 } else { 0 };
+        let tonal = self.pitched >= 2;
+        let voice = !hit && ((loud && near && (sure || b >= 0.95 || (self.open && b >= 0.5) || tonal)) || (whisper && near_soft));
         // eigene Stimme lernen: sichere, laute Sprache
         if !hit && loud && sure && (!known || e_in > self.own * NEAR) {
             self.own = if self.learned == 0 { e_in } else { self.own + (e_in - self.own) * 0.02 };
@@ -288,9 +364,14 @@ impl Denoiser {
     pub fn run(&mut self, x: f32) -> f32 {
         let v = (x * SCALE).clamp(-SCALE, SCALE - 1.0);
         self.inb[self.pos] = v;
-        let y = self.out[self.pos] / SCALE * self.imp.gain();
+        self.dry[self.dn] = v;
+        let d = self.dry[(self.dn + 1024 - DRY) % 1024];
+        self.dn = (self.dn + 1) % 1024;
+        let o = self.out[self.pos];
+        let y = (o + (d - o) * FLOOR_MIX) / SCALE * self.imp.gain();
         self.imp.acc += v * v;
         self.imp.feed(v);
+        self.pitch.feed(v);
         self.imp.k += 1;
         if self.imp.k == SUB { self.imp.k = 0; let f = self.floor.max(0.0); self.imp.sub(f); }
         self.pos += 1;

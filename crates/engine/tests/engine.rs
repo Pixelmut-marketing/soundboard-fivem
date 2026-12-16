@@ -994,3 +994,55 @@ fn sound_vorzeitig_stoppen() {
     let w = &out[stop_at - 480..stop_at + 1500];
     assert!(click(w) < click(&out[12_000..stop_at]) * 1.2, "Knacken beim Stoppen");
 }
+
+/// Kopf weg vom Mikrofon, in den Raum gesprochen: leiser, dumpfer, mit Raumhall und Lüfterrauschen. Der Filter
+/// muss die eigene Stimme trotzdem durchlassen (in 0.1.5 nur zu einem Viertel).
+#[test]
+fn stimme_auf_abstand_kommt_durch() {
+    use engine::{denoise::Denoiser, reverb::Reverb};
+    let mut seed = 77u32;
+    let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed as i32 as f32 / 2.147e9 };
+    let near = talk(125.0, 6.0);
+    let far = talk(125.0, 6.0);
+    let (mut rev, mut lp, mut fan) = (Reverb::new(), biquad::Biquad::lowpass(FS, 2500.0), biquad::Biquad::lowpass(FS, 400.0));
+    // nah -24 dBFS, auf Abstand 22 dB leiser
+    let s = 0.063 / rms(&near);
+    let g = 0.08;
+    let mut x: Vec<f32> = near.iter().map(|v| v * s).collect();
+    x.extend(far.iter().map(|v| { let v = v * s; (lp.run(v) * 0.6 + v * 0.4 + rev.run(v, 0.6) * 1.6) * g }));
+    let x: Vec<f32> = x.iter().map(|v| v + rnd() * 0.0009 + fan.run(rnd()) * 0.02).collect();
+    let mut d = Denoiser::new();
+    let lat = engine::denoise::LATENCY;
+    let n = near.len();
+    let (mut talking, mut open) = (0, 0);
+    for (i, v) in x.iter().enumerate() {
+        d.run(*v);
+        // nur kräftige Stellen der Silben, erst nach einer halben Sekunde auf Abstand
+        if i >= n + 24_000 + lat && i % 240 == 0 && far[i - lat - n].abs() > 0.0 {
+            let k = i - lat - n;
+            let lvl = far[k.saturating_sub(240)..k + 1].iter().fold(0f32, |m, v| m.max(v.abs()));
+            if lvl > 0.1 { talking += 1; if d.is_open() { open += 1 } }
+        }
+    }
+    let share = open as f32 / talking as f32;
+    println!("auf Abstand: Tor offen bei {:.0} %", share * 100.0);
+    assert!(share > 0.85, "Stimme auf Abstand wird verschluckt: {share}");
+}
+
+/// Erst lange weit weg (die Pegelautomatik dreht hoch), dann wieder nah und laut: Sie muss sofort zurücknehmen,
+/// sonst drückt der Begrenzer die Stimme platt und es klingt übersteuert.
+#[test]
+fn pegelautomatik_faengt_lauter_werden_sofort_ab() {
+    let quiet = talk(125.0, 8.0);
+    let loud = talk(125.0, 1.0);
+    let mut lev = Leveler::new(TARGET_LUFS);
+    // weit weg: -40 dBFS, dann nah und laut: -10 dBFS
+    let s = 0.01 / rms(&quiet);
+    for v in &quiet { lev.run(v * s, true); }
+    let high = lev.gain_db();
+    // 30 dB lauter; nach 100 ms muss die Automatik den Großteil davon zurückgenommen haben
+    for v in &loud[..4800] { lev.run(v * s * 31.6, true); }
+    let after = lev.gain_db();
+    println!("Automatik: {high:+.1} dB, 100 ms nach dem Lauterwerden {after:+.1} dB");
+    assert!(high > 15.0 && after < high - 15.0, "Automatik reagiert zu langsam: {high} -> {after}");
+}

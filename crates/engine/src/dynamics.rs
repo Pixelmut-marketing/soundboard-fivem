@@ -45,19 +45,29 @@ impl Compressor {
 
 /// Langsame Pegelautomatik für das Mikrofon, gemessen nach K-Bewertung.
 /// Friert bei Stille ein, damit Rauschen nicht hochgezogen wird.
-pub struct Leveler { k: KWeight, pow: f32, gain_db: f32, lin: f32, n: u32, pub target: f32, pub enabled: bool }
+/// Wird es plötzlich viel lauter (wieder nah am Mikrofon, lauter gesprochen), nimmt sie sofort zurück, statt erst
+/// nach einer Sekunde: sonst müsste der Begrenzer am Ende die Stimme platt drücken, und das klingt übersteuert.
+pub struct Leveler { k: KWeight, pow: f32, fast: f32, gain_db: f32, lin: f32, n: u32, pub target: f32, pub enabled: bool }
+/// So weit darf es kurz (30 ms) über dem Ziel liegen, bevor sofort zurückgenommen wird (Vokale liegen darunter)
+const FAST_OVER: f32 = 9.0;
 impl Leveler {
-    pub fn new(target: f32) -> Self { Self { k: KWeight::new(), pow: 1e-6, gain_db: 0.0, lin: 1.0, n: 0, target, enabled: true } }
+    pub fn new(target: f32) -> Self { Self { k: KWeight::new(), pow: 1e-6, fast: 1e-6, gain_db: 0.0, lin: 1.0, n: 0, target, enabled: true } }
     pub fn gain_db(&self) -> f32 { self.gain_db }
     #[inline]
     pub fn run(&mut self, x: f32, active: bool) -> f32 {
         if !self.enabled { return x; }
         let w = self.k.run(x);
-        if active { self.pow += (w * w - self.pow) * 2.1e-5; } // ca. 1 s
+        if active { self.pow += (w * w - self.pow) * 2.1e-5; self.fast += (w * w - self.fast) * 7e-4; } // ca. 1 s und 30 ms
         self.n += 1;
         if self.n >= 480 {
             self.n = 0;
             if active {
+                let lf = -0.691 + 10.0 * (2.0 * self.fast + 1e-12).log10();
+                if lf + self.gain_db > self.target + FAST_OVER {
+                    self.gain_db = (self.target + FAST_OVER - lf).max(-12.0);
+                    // auch der langsame Pegel weiß jetzt, dass es lauter geworden ist
+                    self.pow = self.pow.max(self.fast);
+                }
                 // Das Signal liegt später auf beiden Kanälen, daher +3 dB.
                 let l = -0.691 + 10.0 * (2.0 * self.pow + 1e-12).log10();
                 let want = (self.target - l).clamp(-12.0, 18.0);
@@ -66,7 +76,9 @@ impl Leveler {
             }
         }
         // Verstärkung weich nachführen, sonst knackt es an den Stufen.
-        self.lin += (db_to_lin_cached(self.gain_db) - self.lin) * 0.001;
+        // zurück schneller (5 ms) als hoch (20 ms)
+        let g = db_to_lin_cached(self.gain_db);
+        self.lin += (g - self.lin) * if g < self.lin { 0.004 } else { 0.001 };
         x * self.lin
     }
 }
