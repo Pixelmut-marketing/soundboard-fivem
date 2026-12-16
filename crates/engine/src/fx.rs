@@ -140,7 +140,8 @@ impl Rotor {
 }
 
 /// Stimmverzerrer: hörbar elektronisch, aber die Vokale behalten ihren Klang, damit jedes Wort verständlich bleibt.
-/// Jede Art hat ein leichtes Schnarren (Pegeltakt mit 76 Hz). Dazu je nach Art: A schnarrt deutlicher,
+/// Jede Art hat ein leichtes Schnarren: jede zweite Stimmperiode leiser (in der Tonhöhenverstellung, siehe
+/// `Shifter::rasp`, damit es in jeder Stimmlage gleich klingt). Dazu je nach Art: A schnarrt deutlicher,
 /// B ist ein billiger Digitalchip, der grob abtastet (nur die Höhen über 2,5 kHz werden körnig, die Sprache
 /// darunter bleibt unberührt), C hat eine kurze Resonanz im Gehäuse (1,5 ms), die metallisch klingt.
 struct Device { ph: f32, smear: [Biquad; SMEAR.len()], hold: f32, n: u32, split: [Biquad; 2], line: [f32; DEV_LINE], w: usize, tone: [Biquad; 2], m: f32 }
@@ -157,9 +158,12 @@ fn allpass(f: f32, q: f32) -> Biquad {
 const SMEAR: [f32; 4] = [80.0, 140.0, 230.0, 380.0];
 const SMEAR_Q: f32 = 0.8;
 const DEV_LINE: usize = 128;
+/// Tiefe des Schnarrens je Art (bei 100 % Stärke): so viel leiser ist jede zweite Periode
+const DEV_A: [f32; 3] = [0.5, 0.25, 0.25];
+/// Ohne Tonhöhenverstellung (eigene Einstellungen, z. B. Funkgerät mit Stimmverzerrer) gibt es keine
+/// Stimmperioden, an die sich das Schnarren hängen kann: dann wie früher ein fester Pegeltakt
 const DEV_HZ: f32 = 76.2;
-/// Tiefe des Schnarrens je Art (bei 100 % Stärke)
-const DEV_A: [f32; 3] = [0.35, 0.15, 0.15];
+const DEV_AM: [f32; 3] = [0.35, 0.15, 0.15];
 /// Digitalchip: jeden fünften Wert halten (9,6 kHz), nur über dieser Grenze
 const HOLD_N: u32 = 5;
 const HOLD_SPLIT: f32 = 2500.0;
@@ -172,14 +176,15 @@ impl Device {
                line: [0.0; DEV_LINE], w: 0, tone: [Biquad::default(); 2], m: -1.0 }
     }
     #[inline]
-    fn run(&mut self, x: f32, m: f32, kind: u8) -> f32 {
+    fn run(&mut self, x: f32, m: f32, kind: u8, synced: bool) -> f32 {
         let kind = (kind as usize).min(2);
-        let y = self.smear.iter_mut().fold(x, |v, f| f.run(v));
-        // Schnarren: leichter Pegeltakt
-        self.ph += DEV_HZ / FS;
-        if self.ph >= 1.0 { self.ph -= 1.0 }
-        let a = DEV_A[kind] * m;
-        let mut y = y * (1.0 - a + a * (TAU * self.ph).sin());
+        let mut y = self.smear.iter_mut().fold(x, |v, f| f.run(v));
+        if !synced {
+            self.ph += DEV_HZ / FS;
+            if self.ph >= 1.0 { self.ph -= 1.0 }
+            let a = DEV_AM[kind] * m;
+            y *= 1.0 - a + a * (TAU * self.ph).sin();
+        }
         if kind == 1 {
             // Digitalchip: grob abgetastet und gehalten, ersetzt wird nur der Anteil über HOLD_SPLIT
             if self.n == 0 { self.hold = y }
@@ -270,6 +275,7 @@ impl VoiceChain {
         self.shift.ratio = (p.pitch / 12.0).exp2();
         self.shift.formant = (p.formant / 12.0).exp2();
         self.shift.mask = p.mask > 0.5;
+        self.shift.rasp = if p.device > 0.0 { DEV_A[(p.device_kind as usize).min(2)] * p.device.min(1.0) } else { 0.0 };
         for (i, q) in [0.541f32, 1.306].into_iter().enumerate() {
             if p.low_cut > 0.0 { self.hp[i].set_highpass(FS, p.low_cut, q); }
             if p.high_cut > 0.0 { self.lp[i].set_lowpass(FS, p.high_cut, q); }
@@ -304,7 +310,7 @@ impl VoiceChain {
     pub fn run(&mut self, x: f32, open: bool) -> f32 {
         let p = self.p;
         let mut y = if p.shifts() { self.shift.run(x) } else { x };
-        if p.device > 0.0 { y = self.device.run(y, p.device, p.device_kind); }
+        if p.device > 0.0 { y = self.device.run(y, p.device, p.device_kind, p.shifts()); }
         self.open_env += ((open as u8 as f32) - self.open_env) * if open { 0.004 } else { 0.0012 };
         let mut rot = 0.0;
         if p.rotor > 0.0 || self.rot_gain > 1e-4 {

@@ -16,6 +16,10 @@ const WIN_ONSET: usize = 192;
 /// Vorgriff beim lückenlosen Verstellen (16 ms): die Körner laufen so weit hinter dem Eingang her, dass die
 /// Tonhöhe eines Wortes schon erkannt ist, bevor sein erstes Korn entsteht. Liegt in der festen Verzögerung.
 const LOOK: f64 = 768.0;
+/// Halten über Erkennungslücken: höchstens so viele Prüfungen (je 5,3 ms, zusammen rund 40 ms)
+const HOLD_MAX: u32 = 8;
+/// und nur, solange die Tiefen nicht unter diesen Anteil der zuletzt sicheren Stimme fallen
+const HOLD_LEVEL: f32 = 0.25;
 
 pub struct Shifter {
     inp: Vec<f32>, low: Vec<f32>, out: Vec<f32>, n: u64,
@@ -31,7 +35,17 @@ pub struct Shifter {
     /// Lückenlos verstellen: wo keine Tonhöhe erkannt wird (Wortanfang, Hauchlaut, Knarren, Flüstern),
     /// wird trotzdem verschoben statt das Original durchzureichen
     pub mask: bool,
+    /// Schnarren im Takt der Stimme (0..1): jede zweite Periode leiser. Weil es an den Stimmstößen hängt und
+    /// nicht an einem festen Takt, schwebt es nie gegen die Stimme und klingt in jeder Stimmlage gleich.
+    pub rasp: f32,
+    odd: bool,
     seed: u32,
+    /// Lückenlos: Tiefenenergie bei der letzten sicheren Erkennung, und wie oft die Tonhöhe seither gehalten wurde
+    vlevel: f32, held: u32,
+    /// Lückenlos: Anteil der Tiefen (unter 900 Hz) an der Energie der letzten 16 ms
+    lowfrac: f32,
+    /// Nur zum Messen: je Korn die Eingangszeit und ob es mit erkannter Tonhöhe entstand
+    #[doc(hidden)] pub trace: Option<Vec<(f64, bool, f32)>>,
 }
 
 impl Shifter {
@@ -39,7 +53,7 @@ impl Shifter {
         Self {
             inp: vec![0.0; N], low: vec![0.0; N], out: vec![0.0; N], n: N as u64,
             dec: vec![0.0; DN], dn: 0, lp: [Biquad::lowpass(FS, 900.0); 2],
-            period: 240.0, voiced: false, jump: 0, locked: false, local: 240.0, mark: N as f64, ts: N as f64, ratio: 1.0, formant: 1.0, mask: false, seed: 0x2545_F491,
+            period: 240.0, voiced: false, jump: 0, locked: false, local: 240.0, mark: N as f64, ts: N as f64, ratio: 1.0, formant: 1.0, mask: false, seed: 0x2545_F491, vlevel: 0.0, held: 0, lowfrac: 1.0, rasp: 0.0, odd: false, trace: None,
         }
     }
     pub fn reset(&mut self) {
@@ -48,6 +62,9 @@ impl Shifter {
         self.voiced = false;
         self.locked = false;
         self.jump = 0;
+        self.held = 0;
+        self.vlevel = 0.0;
+        self.lowfrac = 1.0;
         self.period = 240.0;
         self.ts = self.n as f64;
         self.mark = self.n as f64;
@@ -74,11 +91,27 @@ impl Shifter {
         (r, best)
     }
 
+    /// Beim lückenlosen Verstellen: Erkennung kurz ausgesetzt, die Stimme klingt aber weiter (Tiefen kaum
+    /// schwächer)? Dann die letzte Tonhöhe halten, statt mitten im Vokal auf die Rückfallebene zu springen. Der
+    /// Sprung änderte den Klang schlagartig, das klang wie ein Sprachfehler. Bei Zischlauten und Pausen fehlen
+    /// die Tiefen, dort endet das Halten sofort.
+    fn hold(&mut self, ex: f32) -> bool {
+        if !(self.mask && self.voiced && self.held < HOLD_MAX && ex >= self.vlevel * HOLD_LEVEL) { return false }
+        self.held += 1;
+        true
+    }
+
     fn detect(&mut self) {
         let need = WIN + LAG_MAX;
         let at = |k: usize| self.dec[(self.dn + DN - need + k) & (DN - 1)];
         let mut buf = [0f32; WIN + LAG_MAX];
         for (k, b) in buf.iter_mut().enumerate() { *b = at(k); }
+        // Tiefenenergie der letzten 16 ms (Grundton und erste Formanten liegen hier)
+        let ex: f32 = buf[WIN + LAG_MAX - WIN_ONSET..].iter().map(|v| v * v).sum::<f32>() / WIN_ONSET as f32;
+        if self.mask {
+            let full: f32 = (0..WIN_ONSET * DEC).map(|k| self.inp[(self.n.wrapping_sub(k as u64) & MASK) as usize].powi(2)).sum::<f32>() / (WIN_ONSET * DEC) as f32;
+            self.lowfrac = (ex / full.max(1e-12)).min(1.0);
+        }
         let (mut r, mut best) = Self::corr(&buf, WIN);
         if best < 0.0 { self.voiced = false; return; }
         // Hysterese: einmal stimmhaft, bleibt es bei leicht schwächerer Periodizität
@@ -89,24 +122,27 @@ impl Shifter {
             (r, best) = Self::corr(&buf, WIN_ONSET);
             thr = 0.75;
         }
-        if best < thr { self.voiced = false; return; }
+        if best < thr { if !self.hold(ex) { self.voiced = false; } return; }
         // erster lokaler Gipfel nahe am Maximum, vermeidet Oktavfehler
         let mut pick = 0;
         for lag in LAG_MIN..LAG_MAX {
             if r[lag] >= 0.9 * best && r[lag] >= r[lag - 1] && r[lag] >= r[lag + 1] { pick = lag; break; }
         }
-        if pick == 0 { self.voiced = false; return; }
+        if pick == 0 { if !self.hold(ex) { self.voiced = false; } return; }
         let (a, b, c) = (r[pick - 1], r[pick], r[pick + 1]);
         let d = a - 2.0 * b + c;
         let off = if d.abs() > 1e-9 { (0.5 * (a - c) / d).clamp(-0.5, 0.5) } else { 0.0 };
         let p = (pick as f32 + off) * DEC as f32;
-        if self.voiced && (p / self.period - 1.0).abs() >= 0.2 {
+        // War die Tonhöhe nur gehalten, ist sie nicht mehr sicher: die neue gilt dann sofort
+        if self.voiced && self.held == 0 && (p / self.period - 1.0).abs() >= 0.2 {
             // Sprünge wie Oktavfehler erst übernehmen, wenn sie sich bestätigen
             self.jump += 1;
             if self.jump < 2 { return; }
         }
         self.jump = 0;
-        self.period = if self.voiced && (p / self.period - 1.0).abs() < 0.2 { self.period + (p - self.period) * 0.6 } else { p };
+        self.vlevel = if self.voiced && self.held == 0 { self.vlevel + (ex - self.vlevel) * 0.3 } else { ex };
+        self.period = if self.voiced && self.held == 0 && (p / self.period - 1.0).abs() < 0.2 { self.period + (p - self.period) * 0.6 } else { p };
+        self.held = 0;
         self.voiced = true;
     }
 
@@ -202,19 +238,29 @@ impl Shifter {
             // Körner springt zufällig, sonst entstünde ein Schnarren im Kornabstand.
             self.seed ^= self.seed << 13; self.seed ^= self.seed >> 17; self.seed ^= self.seed << 5;
             let r = (self.seed >> 8) as f64 / (1u32 << 24) as f64;
-            let half = (self.mask_half() / ratio).min(LATENCY as f64 - self.need() - 12.0);
+            // Klangfarbe wie in den Vokalen: Zisch- und Hauchlaute (kaum Tiefen) um den Faktor der Klangfarbe,
+            // sonst klängen sie dunkler als der Rest, ein s fast wie sch. Nicht erkannte Stimme (kräftige Tiefen)
+            // weiter um den Faktor der Tonhöhe, damit auch sie nie in der echten Tonhöhe klingt.
+            let q = ((self.lowfrac - 0.08) / 0.2).clamp(0.0, 1.0) as f64;
+            let fr = f + (ratio - f) * q;
+            let half = (self.mask_half() / ratio.max(fr)).min(LATENCY as f64 - self.need() - 12.0);
             // Lesestelle frei an der Eingangszeit statt am Periodenraster, leicht verwürfelt: so bleibt auch
             // von einer knarrenden, nicht erkannten Stimme kein Pulsabstand übrig
             self.seed ^= self.seed << 13; self.seed ^= self.seed >> 17; self.seed ^= self.seed << 5;
             let r2 = (self.seed >> 8) as f64 / (1u32 << 24) as f64;
-            self.mark = self.ts - half * ratio * 0.5 * r2;
-            (half, half * (0.75 + 0.5 * r), ratio)
+            self.mark = self.ts - half * fr * 0.5 * r2;
+            (half, half * (0.75 + 0.5 * r), fr)
         } else {
             // Stimmlose Laute (s, f, sch, Atem) unverändert durchreichen: Körner mit verschobener Klangfarbe
             // würden ihnen ein Schnarren im Kornabstand aufprägen
             (p, p, 1.0)
         };
-        let gain = (spacing / half) as f32;
+        if let Some(t) = self.trace.as_mut() { t.push((self.mark, self.voiced, self.period)) }
+        let mut gain = (spacing / half) as f32;
+        if self.voiced && self.rasp > 0.0 {
+            self.odd = !self.odd;
+            gain *= if self.odd { 1.0 - self.rasp } else { 1.0 };
+        }
         let center = self.ts + LATENCY as f64;
         let start = (center - half).ceil() as u64;
         let end = (center + half).floor() as u64;
