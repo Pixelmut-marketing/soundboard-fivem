@@ -12,6 +12,8 @@ const XFADE: f32 = 1.0 / 1440.0; // 30 ms
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
     pub mic_db: f32, pub music_db: f32, pub sounds_db: f32, pub monitor_db: f32,
+    /// Musik nur im eigenen Kopfhörer lauter oder leiser; was die anderen hören, bleibt gleich
+    pub music_me_db: f32,
     pub mic_mute: bool,
     /// Mithören als Spiegel: im Kopfhörer genau der Mix der anderen (die Musik läuft dort voraus, damit Gesang passt)
     pub self_listen: bool,
@@ -27,7 +29,7 @@ pub struct Settings {
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { mic_db: 0.0, music_db: -2.0, sounds_db: 0.0, monitor_db: 0.0, mic_mute: false, self_listen: false, echo: true,
+        Self { mic_db: 0.0, music_db: -2.0, sounds_db: 0.0, monitor_db: 0.0, music_me_db: 0.0, mic_mute: false, self_listen: false, echo: true,
                gate: true, auto_level: true, reverb: 0.0, reverb_size: 0.5, duck_db: 0.0, sync: 0.0 }
     }
 }
@@ -95,7 +97,7 @@ impl Smooth { #[inline] fn to(&mut self, t: f32) -> f32 { self.0 += (t - self.0)
 
 pub struct Mixer {
     cmd: Consumer<Cmd>, ev: Producer<Event>, meters: Arc<Meters>,
-    s: Settings, g_mic: Smooth, g_music: Smooth, g_sounds: Smooth, g_mon: Smooth, g_self: Smooth, g_rev: Smooth,
+    s: Settings, g_mic: Smooth, g_music: Smooth, g_me: Smooth, g_sounds: Smooth, g_mon: Smooth, g_self: Smooth, g_rev: Smooth,
     hp: Biquad, dn: Box<Denoiser>, ec: Box<Echo>, open: bool, lev: Leveler,
     /// Spricht man gerade? Beim Mithören lernt die Echo-Entfernung dann nicht (sonst würde sie die eigene Stimme entfernen)
     talking: bool,
@@ -118,7 +120,7 @@ pub fn mixer() -> (Mixer, Handle) {
     let meters = Arc::new(Meters::default());
     let m = Mixer {
         cmd: crx, ev: etx, meters: meters.clone(), s: Settings::default(),
-        g_mic: Smooth(1.0), g_music: Smooth(0.0), g_sounds: Smooth(1.0), g_mon: Smooth(1.0), g_self: Smooth(0.0), g_rev: Smooth(0.0),
+        g_mic: Smooth(1.0), g_music: Smooth(0.0), g_me: Smooth(1.0), g_sounds: Smooth(1.0), g_mon: Smooth(1.0), g_self: Smooth(0.0), g_rev: Smooth(0.0),
         hp: Biquad::highpass(FS, 90.0), dn: Box::new(Denoiser::new()), ec: Box::new(Echo::new()), route: 0.0, open: false, talking: false, lev: Leveler::new(TARGET_LUFS),
         chain: [VoiceChain::new(), VoiceChain::new()], act: 0, xf: 1.0, pending: None,
         rev: Reverb::new(), rev_tail: 0,
@@ -231,6 +233,7 @@ impl Mixer {
 
         let (t_mic, t_mus, t_snd, t_mon) = (if self.s.mic_mute { 0.0 } else { db_to_lin(self.s.mic_db) }, db_to_lin(self.s.music_db), db_to_lin(self.s.sounds_db), db_to_lin(self.s.monitor_db));
         let t_self = self.s.self_listen as u8 as f32;
+        let t_me = db_to_lin(self.s.music_me_db);
         let (mut pk_mic, mut pk_v, mut pk_m, mut pk_s, mut pk_o) = (0f32, 0f32, 0f32, 0f32, 0f32);
 
         for i in 0..n {
@@ -302,13 +305,15 @@ impl Mixer {
 
             let gmon = self.g_mon.to(t_mon);
             let gself = self.g_self.to(t_self);
+            let gme = self.g_me.to(t_me);
             let t = test.unwrap_or(0.0);
             let k = if test.is_some() { 0.0 } else { gmon };
             // Kopfhörer: normal Musik in Stereo und Sounds. Als Spiegel genau der Mix der anderen (mono, mit der
             // eigenen Stimme samt Effekt und Hall); nur das Lied kommt ohne Versatz, damit man im Takt singt.
             let mm = self.tx_mon.run(mono, talk);
             let d = self.tx_mon.level;
-            let mirror = y + mm + (s[0] + s[1]) * 0.5;
+            let mirror = y + mm * gme + (s[0] + s[1]) * 0.5;
+            let d = d * gme;
             let l = (m[0] * d + s[0]) * (1.0 - gself) + mirror * gself + self.bus_p[i * 2];
             let r = (m[1] * d + s[1]) * (1.0 - gself) + mirror * gself + self.bus_p[i * 2 + 1];
             mon[i] = self.lim_mon.run([l * k + t, r * k + t]);

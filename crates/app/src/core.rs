@@ -7,7 +7,7 @@ use std::{collections::HashMap, fs, path::PathBuf, sync::{Arc, Mutex, atomic::Or
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Target { Sound(u32), Preset(usize), Stop, Mute, Music }
 #[derive(Clone, Copy, Debug)]
-pub enum Level { Mic, Music, Sounds, Monitor, Reverb, ReverbSize }
+pub enum Level { Mic, Music, MusicMe, Sounds, Monitor, Reverb, ReverbSize }
 #[derive(Clone, Copy, Debug)]
 pub enum Toggle { SelfListen, Echo, Gate, AutoLevel, Duck, Light, CloseToTray }
 #[derive(Clone, Copy, Debug)]
@@ -433,7 +433,7 @@ impl Core {
             }
             Msg::Level(l, v) => {
                 let c = &mut self.cfg;
-                match l { Level::Mic => c.mic_db = v, Level::Music => c.music_db = v, Level::Sounds => c.sounds_db = v, Level::Monitor => c.monitor_db = v, Level::Reverb => c.reverb = v, Level::ReverbSize => c.reverb_size = v }
+                match l { Level::Mic => c.mic_db = v, Level::Music => c.music_db = v, Level::MusicMe => c.music_me_db = v, Level::Sounds => c.sounds_db = v, Level::Monitor => c.monitor_db = v, Level::Reverb => c.reverb = v, Level::ReverbSize => c.reverb_size = v }
                 self.apply(); self.changed()
             }
             Msg::Toggle(t) => {

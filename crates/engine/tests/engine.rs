@@ -1055,3 +1055,34 @@ fn pegelautomatik_faengt_lauter_werden_sofort_ab() {
     println!("Automatik: {high:+.1} dB, 100 ms nach dem Lauterwerden {after:+.1} dB");
     assert!(high > 15.0 && after < high - 15.0, "Automatik reagiert zu langsam: {high} -> {after}");
 }
+
+/// „Musik nur für dich“ ändert nur den eigenen Kopfhörer; was die anderen hören, bleibt genau gleich.
+#[test]
+fn musik_nur_fuer_mich() {
+    let d: Vec<f32> = (0..48_000 * 3 * 2).map(|i| 0.2 * (TAU * 440.0 * (i / 2) as f32 / FS).sin()).collect();
+    write_wav(&tmp("me.wav"), 48_000, 2, &d);
+    decode::import(&tmp("me.wav"), &tmp("me.sbc")).unwrap();
+    let run = |me: f32, mirror: bool| {
+        let (mut m, mut h) = mixer();
+        let _ = h.cmd.push(Cmd::Settings(Settings { gate: false, auto_level: false, echo: false, music_db: 0.0, music_me_db: me, self_listen: mirror, ..Default::default() }));
+        let st = Streamer::start();
+        let _ = h.cmd.push(Cmd::PlayMusic(st.open(3, &tmp("me.sbc"), None, 0, 1.0, 0.0).unwrap()));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let (mut out, mut mon) = (Vec::new(), Vec::new());
+        for b in 0..400 {
+            let (mut o, mut mo) = ([0f32; 240], [[0f32; 2]; 240]);
+            m.render(&[0.0; 240], &mut o, &mut mo);
+            if b >= 200 { out.extend(o); mon.extend(mo.iter().map(|f| f[0])); }
+            if b % 4 == 0 { std::thread::sleep(std::time::Duration::from_millis(4)) }
+        }
+        (rms(&out), rms(&mon))
+    };
+    for mirror in [false, true] {
+        let (o0, h0) = run(0.0, mirror);
+        let (o1, h1) = run(-12.0, mirror);
+        println!("Spiegel {mirror}: andere {:.1} → {:.1} dB, Kopfhörer {:.1} → {:.1} dB", 20.0 * o0.log10(), 20.0 * o1.log10(), 20.0 * h0.log10(), 20.0 * h1.log10());
+        assert!(o0 > 0.01 && h0 > 0.01, "Musik läuft");
+        assert!((20.0 * (o1 / o0).log10()).abs() < 0.2, "die anderen hören gleich laut");
+        assert!((20.0 * (h0 / h1).log10() - 12.0).abs() < 1.0, "im Kopfhörer 12 dB leiser");
+    }
+}

@@ -52,6 +52,8 @@ impl Preset {
 pub struct Config {
     pub mic: Option<String>, pub headphones: Option<String>, pub cable: Option<String>,
     pub mic_db: f32, pub music_db: f32, pub sounds_db: f32, pub monitor_db: f32,
+    /// Musik nur im eigenen Kopfhörer lauter oder leiser
+    pub music_me_db: f32,
     /// Mithören als Spiegel: genau das hören, was die anderen hören
     pub self_listen: bool,
     /// Echo vom eigenen Kopfhörer aus dem Mikrofon herausrechnen
@@ -76,7 +78,7 @@ pub const VERSION: u32 = 6;
 impl Default for Config {
     fn default() -> Self {
         let s = Settings::default();
-        Self { mic: None, headphones: None, cable: None, mic_db: s.mic_db, music_db: s.music_db, sounds_db: s.sounds_db, monitor_db: s.monitor_db,
+        Self { mic: None, headphones: None, cable: None, mic_db: s.mic_db, music_db: s.music_db, sounds_db: s.sounds_db, monitor_db: s.monitor_db, music_me_db: s.music_me_db,
             self_listen: false, echo: true, gate: true, auto_level: true, reverb: 0.0, reverb_size: 0.5, duck: true, sync: None,
             sounds: vec![], songs: vec![], presets: Preset::builtins(),
             key_stop: None, key_mute: None, key_music: None, preset: 0, light: false, setup_done: false, close_to_tray: true, next_id: 1, version: VERSION }
@@ -84,7 +86,7 @@ impl Default for Config {
 }
 impl Config {
     pub fn settings(&self, mic_mute: bool) -> Settings {
-        Settings { mic_db: self.mic_db, music_db: self.music_db, sounds_db: self.sounds_db, monitor_db: self.monitor_db, mic_mute, self_listen: self.self_listen, echo: self.echo,
+        Settings { mic_db: self.mic_db, music_db: self.music_db, sounds_db: self.sounds_db, monitor_db: self.monitor_db, music_me_db: self.music_me_db, mic_mute, self_listen: self.self_listen, echo: self.echo,
             gate: self.gate, auto_level: self.auto_level, reverb: self.reverb, reverb_size: self.reverb_size,
             duck_db: if self.duck { 8.0 } else { 0.0 }, sync: self.sync.unwrap_or(0.0) }
     }

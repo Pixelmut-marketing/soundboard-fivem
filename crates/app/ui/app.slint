@@ -9,7 +9,7 @@ export struct Edit { id: int, name: string, page: string, key: string, db: float
 // kind: Nummer der mitgelieferten Stimme, -1 = eigene
 export struct Voice { index: int, kind: int, name: string, note: string, key: string, builtin: bool, pitch: float, formant: float, low: float, high: float, drive: float, presence: float,
     noise: float, squelch: float, rotor: float, compress: float, gain: float, body: float, horn: float, space: float, device: float }
-export struct Mix { mic: float, music: float, sounds: float, monitor: float, reverb: float, size: float, self-listen: bool, echo: bool, gate: bool, auto: bool, duck: bool, light: bool, tray: bool }
+export struct Mix { mic: float, music: float, music-me: float, sounds: float, monitor: float, reverb: float, size: float, self-listen: bool, echo: bool, gate: bool, auto: bool, duck: bool, light: bool, tray: bool }
 export struct Setup { cable: string, mic: string, head: string, problem: string, sync: string, sync-ok: bool, measured: bool, tools: bool, recording: bool, calibrating: bool, has-rec: bool, key-stop: string, key-mute: string, key-music: string, deck: bool, deck-old: bool }
 
 // Kleine Überschrift einer Spalte, gesperrt gesetzt
@@ -491,7 +491,7 @@ export component AppWindow inherits Window {
                 Cap { text: "DEINE TITEL"; }
                 Rectangle {
                     vertical-stretch: 1;
-                    min-height: 60px;
+                    min-height: 42px;
                     clip: true;
                     Flickable {
                         content-height: root.songs.length * 42px;
@@ -516,11 +516,13 @@ export component AppWindow inherits Window {
                 }
                 Rectangle { height: 1px; background: T.line; }
                 Rectangle { height: 8px; }
-                Fader { label: "Lautstärke der Musik"; lo: -30; hi: 12; def: -2; unit: " dB"; sign: true; zero: "0 dB"; value: root.mix.music; level: root.lv-music; moved(v) => { root.level("music", v); } }
+                Fader { label: "Musik für die anderen"; lo: -30; hi: 12; def: -2; unit: " dB"; sign: true; zero: "0 dB"; value: root.mix.music; level: root.lv-music; moved(v) => { root.level("music", v); } }
+                Fader { label: "Musik nur für dich"; lo: -30; hi: 12; unit: " dB"; sign: true; zero: "0 dB"; value: root.mix.music-me; moved(v) => { root.level("music-me", v); } }
                 Fader { label: "Hall auf deiner Stimme"; step: 0.01; scale: 100; unit: " %"; zero: "aus"; value: root.mix.reverb; moved(v) => { root.level("reverb", v); } }
                 Switch { text: "Musik macht Platz, wenn ich spreche"; on: root.mix.duck; toggled => { root.toggle("duck"); } }
-                Txt { width: 100%; color: T.faint; font-size: 12px; wrap: word-wrap;
-                    text: "In FiveM einmal in die Konsole (F8): setvoiceintent music. Sonst filtert FiveM die Musik weg."; }
+                // Im kleinsten Fenster ist dafür kein Platz; dieselbe Anleitung steht auch unter Einrichten
+                if root.height >= 700px: Txt { width: 100%; color: T.faint; font-size: 12px; wrap: word-wrap;
+                    text: "Damit FiveM die Musik nicht als Störgeräusch wegfiltert, einmal in die Konsole (F8): voice_enableNoiseSuppression false"; }
             }
         }
     }
@@ -668,7 +670,7 @@ export component AppWindow inherits Window {
                 }
                 Step {
                     n: 7; title: "Im Spiel";
-                    info: "Wähle in FiveM als Mikrofon „CABLE Output“. Für Musik gibst du bei Servern mit pma-voice in der Konsole (F8) „setvoiceintent music“ ein, sofern der Server das erlaubt. Sonst hält FiveM die Musik für Störgeräusch und filtert sie weg. Deine Stimme bleibt trotzdem sauber, das übernimmt Decoy. Halte wie gewohnt die Sprechtaste.";
+                    info: "Wähle in FiveM als Mikrofon „CABLE Output“. Für Musik gibst du einmal in der Konsole (F8) „voice_enableNoiseSuppression false“ und dann „voice_inBitrate 128000“ ein. Sonst hält FiveM die Musik für Störgeräusch, filtert sie weg und sendet sie in schlechter Qualität. Deine Stimme bleibt trotzdem sauber, das übernimmt Decoy. Halte wie gewohnt die Sprechtaste.";
                 }
                 Step {
                     n: 8; title: "Stream Deck"; state: root.setup.deck-old ? "Update da" : root.setup.deck ? "installiert" : ""; ok: root.setup.deck && !root.setup.deck-old;

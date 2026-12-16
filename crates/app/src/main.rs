@@ -133,7 +133,7 @@ fn apply(a: &mut App) {
     w.set_voice(Voice { index: c.preset as i32, kind: p.builtin.map(|b| if b == 7 || b == 8 { 1 } else { b as i32 }).unwrap_or(-1), name: s(&p.name), note: s(note(p.builtin)), key: key(&p.key), builtin: p.builtin.is_some(),
         pitch: p.pitch, formant: p.formant, low: p.low_cut, high: if p.high_cut <= 0.0 { 12_000.0 } else { p.high_cut },
         drive: p.drive, presence: p.presence, noise: p.noise, squelch: p.squelch, rotor: p.rotor, compress: p.compress, gain: p.gain_db, body: p.body, horn: p.horn, space: p.space, device: p.device });
-    w.set_mix(Mix { mic: c.mic_db, music: c.music_db, sounds: c.sounds_db, monitor: c.monitor_db, reverb: c.reverb, size: c.reverb_size, self_listen: c.self_listen, echo: c.echo, gate: c.gate, auto: c.auto_level, duck: c.duck, light: c.light, tray: c.close_to_tray });
+    w.set_mix(Mix { mic: c.mic_db, music: c.music_db, music_me: c.music_me_db, sounds: c.sounds_db, monitor: c.monitor_db, reverb: c.reverb, size: c.reverb_size, self_listen: c.self_listen, echo: c.echo, gate: c.gate, auto: c.auto_level, duck: c.duck, light: c.light, tray: c.close_to_tray });
     let r = &v.running;
     w.set_setup(Setup { cable: s(r.cable.as_deref().unwrap_or("")), mic: s(r.mic.as_deref().unwrap_or("")), head: s(r.headphones.as_deref().unwrap_or("")), problem: s(r.problem.as_deref().unwrap_or("")),
         sync: s(sync_state(r, c, v.route_ms)), sync_ok: r.mic.is_some() && r.headphones.is_some(), measured: c.sync.is_some(), tools: v.tools, recording: v.recording, calibrating: v.calibrating, has_rec: v.has_recording,
@@ -228,7 +228,7 @@ fn create() -> Result<(), slint::PlatformError> {
     });
     w.on_voice_action(|n| { let i = with(|a| a.view.as_ref().map(|v| v.cfg.preset)).flatten(); if let Some(i) = i { send(match n.as_str() { "new" => Msg::NewPreset, "reset" => Msg::ResetPreset(i), _ => Msg::DeletePreset(i) }) } });
     w.on_rename_preset(|t| { let i = with(|a| a.view.as_ref().map(|v| v.cfg.preset)).flatten(); if let Some(i) = i { send(Msg::RenamePreset(i, t.to_string())) } });
-    w.on_level(|n, v| { let l = match n.as_str() { "mic" => Level::Mic, "music" => Level::Music, "sounds" => Level::Sounds, "monitor" => Level::Monitor, "reverb" => Level::Reverb, "size" => Level::ReverbSize, _ => return }; send(Msg::Level(l, v)) });
+    w.on_level(|n, v| { let l = match n.as_str() { "mic" => Level::Mic, "music" => Level::Music, "music-me" => Level::MusicMe, "sounds" => Level::Sounds, "monitor" => Level::Monitor, "reverb" => Level::Reverb, "size" => Level::ReverbSize, _ => return }; send(Msg::Level(l, v)) });
     w.on_toggle(|n| send(Msg::Toggle(match n.as_str() { "self" => Toggle::SelfListen, "echo" => Toggle::Echo, "gate" => Toggle::Gate, "auto" => Toggle::AutoLevel, "duck" => Toggle::Duck, "light" => Toggle::Light, _ => Toggle::CloseToTray })));
     w.on_stop_all(|| send(Msg::StopAll));
     w.on_mute(|| send(Msg::Mute));
