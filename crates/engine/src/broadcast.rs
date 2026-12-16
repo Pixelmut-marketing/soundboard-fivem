@@ -2,11 +2,15 @@
 //! Sprach-Codec (Opus, normal 48 kbit/s), schneidet je nach Einstellung die Tiefen ab und spielt es bei den
 //! anderen oft über Headsets oder leise im Spiel ab. Rohe Musik klingt dort dünn und flach. Darum:
 //!
-//! - Bass als Obertöne: Aus dem Tiefbass (unter 120 Hz) werden seine Obertöne erzeugt. Das Ohr hört daraus
+//! - Bass als Obertöne, nur ein Hauch: Aus dem Tiefbass (unter 120 Hz) werden seine Obertöne erzeugt. Das Ohr hört daraus
 //!   den Grundton wieder heraus, auch wenn der selbst abgeschnitten wird oder der Lautsprecher ihn nicht kann.
-//! - Drei Bänder einzeln verdichtet (Bass, Mitten, Höhen): Die Musik bleibt gleichmäßig voll und präsent,
+//! - Drei Bänder einzeln sanft verdichtet (Bass, Mitten, Höhen): Die Musik bleibt gleichmäßig voll und präsent,
 //!   statt dass leise Stellen im Codec und im Spiellärm untergehen.
-//! - Etwas Glanz in den Höhen, den der Codec bei 48 kbit/s sonst glattbügelt.
+//! - Etwas mehr Präsenz um 3 kHz, damit Gesang und Rap deutlich bleiben.
+//!
+//! Früher waren Obertöne und Verdichtung viel kräftiger, für FiveM mit Rauschfilter und Tiefenfilter. Ohne
+//! diese Filter (Rauschunterdrückung aus, `setvoiceintent music`) machte das den Bass dumpf (Obertöne um
+//! 250 Hz, nur 7 dB unter dem Bass) und drückte den Gesang. Gemessen mit `examples/musik_bass.rs`.
 //! - Stimme vor Musik: Wird gesprochen, macht die Musik vor allem in den Mitten Platz (dort liegt die
 //!   Verständlichkeit der Stimme). Bass und Höhen bleiben stehen, so läuft die Musik spürbar weiter.
 //!
@@ -18,9 +22,11 @@ const LOW: f32 = 200.0;
 const HIGH: f32 = 3000.0;
 /// Bandgrenze des Tiefbasses, aus dem Obertöne entstehen, und wie kräftig sie dazukommen
 const SUB: f32 = 120.0;
-const HARM: f32 = 0.9;
-/// Absenkung, solange gesprochen wird: Bass, Mitten, Höhen (-5, -10, -6 dB)
-const DUCK: [f32; 3] = [0.56, 0.32, 0.5];
+const HARM: f32 = 0.15;
+/// Präsenz um 3 kHz (dB)
+const PRESENCE: f32 = 1.5;
+/// Absenkung, solange gesprochen wird: Bass, Mitten, Höhen (-3, -10, -6 dB)
+const DUCK: [f32; 3] = [0.7, 0.32, 0.5];
 /// So lange bleibt die Musik nach dem letzten Wort noch unten, damit sie zwischen Wörtern nicht pumpt
 const HOLD: f32 = 0.35;
 
@@ -31,7 +37,7 @@ pub struct MusicTx {
     lo: [Biquad; 2], hi: [Biquad; 2],
     sub: [Biquad; 2], harm_hp: [Biquad; 2], harm_lp: Biquad,
     comp: [Compressor; 3],
-    air: Biquad,
+    pres: Biquad,
     duck: [f32; 3], hold: u32,
     /// Samples ohne Musik am Stück; nach einer Sekunde Pause rechnet die Bearbeitung nicht mehr mit
     idle: u32,
@@ -49,19 +55,19 @@ impl MusicTx {
             c.thr = thr; c.ratio = ratio;
             c
         };
-        let mut air = Biquad::default();
-        air.set_peak(FS, 8000.0, 0.7, 1.5);
+        let mut pres = Biquad::default();
+        pres.set_peak(FS, 3000.0, 0.8, PRESENCE);
         Self {
             lo: [Biquad::lowpass(FS, LOW), Biquad::lowpass(FS, LOW)],
             hi: [Biquad::highpass(FS, HIGH), Biquad::highpass(FS, HIGH)],
             sub: [Biquad::lowpass(FS, SUB), Biquad::lowpass(FS, SUB)],
             harm_hp: [Biquad::highpass(FS, 90.0), Biquad::highpass(FS, 90.0)],
             harm_lp: Biquad::lowpass(FS, 450.0),
-            // Bass langsamer (sonst brummt er im Takt), Höhen schnell
-            comp: [band(-28.0, 3.0, 12.0, 220.0), band(-32.0, 2.5, 6.0, 150.0), band(-38.0, 2.5, 2.0, 90.0)],
-            air,
+            // sanft (sonst wird der Bass dumpf und der Gesang flach); Bass langsamer, Höhen schnell
+            comp: [band(-28.0, 1.5, 12.0, 220.0), band(-32.0, 1.2, 6.0, 150.0), band(-38.0, 1.2, 2.0, 90.0)],
+            pres,
             duck: [1.0; 3], hold: 0, idle: 0,
-            k_in: KWeight::new(), k_out: KWeight::new(), p_in: 1e-9, p_out: 1e-9, gain: 2.0, // typischer Ausgleich: +6 dB
+            k_in: KWeight::new(), k_out: KWeight::new(), p_in: 1e-9, p_out: 1e-9, gain: 1.45, // typischer Ausgleich: +3 dB
             level: 1.0,
         }
     }
@@ -89,13 +95,13 @@ impl MusicTx {
         // es verzerrt also bei keinem Pegel stärker
         let s = two(&mut self.sub, m);
         let h = self.harm_lp.run(two(&mut self.harm_hp, s.abs()));
-        let x = m + h * HARM;
+        // Präsenz vorweg, so zählt sie beim Lautheitsausgleich mit
+        let x = self.pres.run(m + h * HARM);
         // drei Bänder; die Mitten sind der Rest, so ergibt die Summe ohne Bearbeitung genau das Signal
         let lo = two(&mut self.lo, x);
         let hi = two(&mut self.hi, x);
         let mid = x - lo - hi;
-        // Glanz nur im oberen Band (darunter wirkt das Filter bei 8 kHz ohnehin nicht)
-        let b = [self.comp[0].run(lo), self.comp[1].run(mid), self.air.run(self.comp[2].run(hi))];
+        let b = [self.comp[0].run(lo), self.comp[1].run(mid), self.comp[2].run(hi)];
         let y = b[0] + b[1] + b[2];
         // gleiche Lautheit wie vorher; gemessen vor dem Absenken, damit das Reden nichts verstellt
         let (ki, ko) = (self.k_in.run(m), self.k_out.run(y));

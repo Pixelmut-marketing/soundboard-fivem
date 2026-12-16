@@ -516,8 +516,8 @@ export component AppWindow inherits Window {
                 }
                 Rectangle { height: 1px; background: T.line; }
                 Rectangle { height: 8px; }
-                Fader { label: "Musik für die anderen"; lo: -30; hi: 12; def: -2; unit: " dB"; sign: true; zero: "0 dB"; value: root.mix.music; level: root.lv-music; moved(v) => { root.level("music", v); } }
-                Fader { label: "Musik nur für dich"; lo: -30; hi: 12; unit: " dB"; sign: true; zero: "0 dB"; value: root.mix.music-me; moved(v) => { root.level("music-me", v); } }
+                Fader { label: "Musik: was die anderen hören"; lo: -30; hi: 12; def: -2; unit: " dB"; sign: true; zero: "0 dB"; value: root.mix.music; level: root.lv-music; moved(v) => { root.level("music", v); } }
+                Fader { label: "Musik: was du selbst hörst"; lo: -30; hi: 12; unit: " dB"; sign: true; zero: "0 dB"; value: root.mix.music-me; moved(v) => { root.level("music-me", v); } }
                 Fader { label: "Hall auf deiner Stimme"; step: 0.01; scale: 100; unit: " %"; zero: "aus"; value: root.mix.reverb; moved(v) => { root.level("reverb", v); } }
                 Switch { text: "Musik macht Platz, wenn ich spreche"; on: root.mix.duck; toggled => { root.toggle("duck"); } }
                 // Im kleinsten Fenster ist dafür kein Platz; dieselbe Anleitung steht auch unter Einrichten
@@ -646,7 +646,7 @@ export component AppWindow inherits Window {
                     n: 3; title: "Kopfhörer"; state: root.setup.head != "" ? "verbunden" : "nicht verbunden"; ok: root.setup.head != "";
                     info: "Hier hörst du Musik und Sounds. Keine Lautsprecher verwenden, sonst landet die Musik doppelt im Mikrofon.";
                     DevList { items: root.heads; empty: "Kein Kopfhörer gefunden"; pick(i) => { root.device("h", i); } }
-                    Fader { label: "Lautstärke im Kopfhörer"; lo: -30; hi: 6; unit: " dB"; sign: true; zero: "0 dB"; value: root.mix.monitor; moved(v) => { root.level("monitor", v); } }
+                    Fader { label: "Gesamtlautstärke im Kopfhörer"; lo: -30; hi: 6; unit: " dB"; sign: true; zero: "0 dB"; value: root.mix.monitor; moved(v) => { root.level("monitor", v); } }
                     Switch { text: "Musik aus dem Kopfhörer, die ins Mikrofon dringt, herausrechnen"; on: root.mix.echo; toggled => { root.toggle("echo"); } }
                 }
                 Step {
