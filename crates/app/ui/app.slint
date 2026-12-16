@@ -221,6 +221,9 @@ export component AppWindow inherits Window {
     in property <string> link-note;
     in property <bool> linking;
     in property <bool> installing;
+    /// Neuere Version auf GitHub ("" wenn aktuell) und ob sie gerade geladen wird
+    in property <string> update-version;
+    in property <bool> update-busy;
     // 3 = Einrichten ist offen
     in-out property <int> view: 0;
     in-out property <bool> editing;
@@ -253,6 +256,7 @@ export component AppWindow inherits Window {
     callback clear-key(string);
     callback device(string, string);
     callback action(string);
+    callback update;
 
     property <bool> ready: root.setup.cable != "" && root.setup.mic != "";
     property <bool> can-play: root.song-on || root.songs.length > 0;
@@ -282,6 +286,8 @@ export component AppWindow inherits Window {
                     text: root.setup.problem != "" ? root.setup.problem : root.message; font-size: 12px;
                     color: root.setup.problem != "" ? T.danger : T.dim; }
             }
+            if root.update-version != "": VerticalLayout { alignment: center;
+                Btn { primary: true; enabled: !root.update-busy; text: root.update-busy ? "Update lädt …" : "Update auf " + root.update-version; clicked => { root.update(); } } }
             VerticalLayout { alignment: center; Btn { framed: true; icon: root.muted ? "mic-off" : "mic"; text: root.muted ? "Mikrofon ist stumm" : "Stumm schalten"; active: root.muted; clicked => { root.mute(); } } }
             VerticalLayout { alignment: center; Btn { framed: true; icon: "stop"; text: "Alles stoppen"; clicked => { root.stop-all(); } } }
             VerticalLayout { alignment: center;

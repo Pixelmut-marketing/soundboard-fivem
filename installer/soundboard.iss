@@ -1,6 +1,6 @@
 ; Inno Setup. Installiert nur für den angemeldeten Nutzer, ohne Administratorrechte.
 #ifndef Version
-#define Version "0.1.5"
+#define Version "0.1.6"
 #endif
 [Setup]
 AppId={{6C1C6A3E-6C0B-4B0E-9B55-0B6B4B6E5F11}
@@ -39,6 +39,8 @@ Name: "{autoprograms}\Decoy"; Filename: "{app}\Decoy.exe"
 Name: "{autodesktop}\Decoy"; Filename: "{app}\Decoy.exe"; Tasks: desktop
 [Run]
 Filename: "{app}\Decoy.exe"; Description: "Decoy starten"; Flags: nowait postinstall skipifsilent
+; Update aus Decoy heraus: still installiert, danach startet Decoy wieder
+Filename: "{app}\Decoy.exe"; Flags: nowait; Check: RestartAfterUpdate
 [Code]
 { Decoy läuft nach dem Schließen des Fensters im Infobereich weiter und hat dann kein Fenster, das Windows
   zum Beenden auffordern könnte. Deshalb beenden Setup und Deinstallation es selbst, sonst lässt sich die
@@ -55,6 +57,12 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   StopSoundboard();
   Result := '';
+end;
+
+{ Decoy startet das Setup für ein Update mit /neustart=1 }
+function RestartAfterUpdate(): Boolean;
+begin
+  Result := ExpandConstant('{param:neustart|0}') = '1';
 end;
 
 function InitializeUninstall(): Boolean;

@@ -5,6 +5,7 @@ mod core;
 mod hotkeys;
 mod links;
 mod remote;
+mod update;
 
 use crate::core::{Level, Live, Msg, Param, Target, Toggle, View};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
@@ -21,7 +22,9 @@ fn sync_state(r: &audio::Running, c: &config::Config, route_ms: f32) -> String {
 }
 
 struct Ui { win: AppWindow, sounds: Rc<VecModel<SoundItem>>, _timer: Timer }
-struct App { tx: Sender<Msg>, live: Arc<Live>, view: Option<View>, ui: Option<Ui>, page: String, sel: u32 }
+struct App { tx: Sender<Msg>, live: Arc<Live>, view: Option<View>, ui: Option<Ui>, page: String, sel: u32,
+    /// Neuere Version auf GitHub, und ob sie gerade geladen wird
+    update: Option<update::Release>, updating: bool, tmp: PathBuf }
 thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
 
 fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> { APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f))) }
@@ -105,6 +108,8 @@ fn apply(a: &mut App) {
     w.set_linking(v.linking);
     w.set_installing(v.installing);
     w.set_capture(s(target_name(&v.capture)));
+    w.set_update_version(s(a.update.as_ref().map(|r| r.version.as_str()).unwrap_or("")));
+    w.set_update_busy(a.updating);
 
     let mut pages: Vec<String> = vec![ALL.into()];
     for p in c.sounds.iter().map(|x| &x.page).filter(|p| !p.is_empty()) { if !pages.contains(p) { pages.push(p.clone()) } }
@@ -232,6 +237,7 @@ fn create() -> Result<(), slint::PlatformError> {
     w.on_seek(|t| send(Msg::Seek(t)));
     w.on_capture_key(|n| { with(|a| { let t = target(a, &n); let _ = a.tx.send(Msg::Capture(t)); }); });
     w.on_clear_key(|n| { with(|a| if let Some(t) = target(a, &n) { let _ = a.tx.send(Msg::ClearKey(t)); }); });
+    w.on_update(start_update);
     w.on_device(|k, id| send(Msg::Device(k.chars().next().unwrap_or('m'), id.to_string())));
     w.on_action(|n| match n.as_str() {
         "vbcable" => open_url("https://www.vb-cable.com"),
@@ -274,6 +280,40 @@ fn open() {
 }
 fn quit() { send(Msg::Quit); close(); std::thread::sleep(Duration::from_millis(150)); let _ = slint::quit_event_loop(); }
 
+/// Beim Start (nach 20 s) und danach alle 6 Stunden auf GitHub nach einer neueren Version sehen
+fn watch_updates(tmp: PathBuf) {
+    if !cfg!(windows) || std::env::var_os("SOUNDBOARD_NO_UPDATE").is_some() { return }
+    let _ = std::thread::Builder::new().name("update".into()).spawn(move || {
+        std::thread::sleep(Duration::from_secs(20));
+        loop {
+            // ohne Netz oder bei Fehlern still weiter, beim nächsten Mal klappt es
+            if let Ok(Some(r)) = update::check(&tmp) {
+                let _ = slint::invoke_from_event_loop(move || { with(|a| { if !a.updating { a.update = Some(r); apply(a) } }); });
+            }
+            std::thread::sleep(Duration::from_secs(6 * 3600));
+        }
+    });
+}
+/// Update laden, prüfen und still installieren; Decoy beendet sich dafür und startet danach neu
+fn start_update() {
+    let job = with(|a| {
+        if a.updating { return None }
+        let r = a.update.clone()?;
+        a.updating = true;
+        apply(a);
+        Some((r, a.tmp.clone()))
+    }).flatten();
+    let Some((r, tmp)) = job else { return };
+    send(Msg::Status(format!("Lade Decoy {} …", r.version)));
+    let _ = std::thread::Builder::new().name("update".into()).spawn(move || {
+        let res = update::download(&r, &tmp).and_then(|exe| update::run(&exe));
+        let _ = slint::invoke_from_event_loop(move || match res {
+            Ok(()) => { send(Msg::Status(format!("Decoy {} wird installiert und startet gleich neu.", r.version))); Timer::single_shot(Duration::from_millis(300), quit) }
+            Err(e) => { with(|a| { a.updating = false; apply(a) }); send(Msg::Status(e)) }
+        });
+    });
+}
+
 #[cfg(windows)]
 fn already_running() -> bool {
     use windows_sys::Win32::{Foundation::{ERROR_ALREADY_EXISTS, GetLastError}, System::Threading::CreateMutexW};
@@ -286,6 +326,7 @@ fn already_running() -> bool { false }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if already_running() { return Ok(()) }
     let paths = config::Paths::new()?;
+    let tmp = paths.tmp();
     let latest: Arc<Mutex<Option<View>>> = Arc::default();
     let l2 = latest.clone();
     let with_audio = std::env::var_os("SOUNDBOARD_NO_AUDIO").is_none();
@@ -297,7 +338,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(v) = v { with(|a| { let first = a.view.is_none(); if first && !v.cfg.setup_done { if let Some(u) = &a.ui { u.win.set_view(3) } } a.view = Some(v); apply(a) }); }
         });
     });
-    APP.with(|a| *a.borrow_mut() = Some(App { tx, live, view: None, ui: None, page: ALL.into(), sel: 0 }));
+    APP.with(|a| *a.borrow_mut() = Some(App { tx, live, view: None, ui: None, page: ALL.into(), sel: 0, update: None, updating: false, tmp: tmp.clone() }));
+    watch_updates(tmp);
     let imports: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).filter(|p| p.is_file()).collect();
     if !imports.is_empty() { send(Msg::Import(imports)) }
     let tray = Tray::new()?;
@@ -350,6 +392,8 @@ fn shots() {
                 w.set_song_pos(s("1:23")); w.set_song_len(s("5:55")); w.set_song_progress(if on { 0.23 } else { 0.0 });
                 // dazu ein laufender Sound mit Stopp-Knopf
                 with(|a| { let mut p = a.live.playing.lock().unwrap(); p.clear(); if on { p.push(core::Playing::demo(2, 100, 40)) } });
+                // Update-Hinweis im Kopf, auch im kleinsten Fenster
+                w.set_update_version(s(if on || v.0 == "klein" { "0.1.7" } else { "" }));
             }
             2 => { let b = w.window().take_snapshot().expect("Foto"); std::fs::write(format!("{dir}/{}_{}x{}.rgba", v.0, b.width(), b.height()), b.as_bytes()).unwrap(); }
             _ => {}

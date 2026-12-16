@@ -3,12 +3,26 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      veroeffentlichen:
+        description: "Als Update veröffentlichen (Release mit Installer und Prüfsumme; Decoy bietet es dann an)"
+        type: boolean
+        default: false
+      notizen:
+        description: "Was ist neu (erscheint im Release)"
+        type: string
+        default: ""
 permissions:
   contents: read
+env:
+  # Nicht beim echten GitHub nach Updates fragen, solange hier getestet wird
+  SOUNDBOARD_NO_UPDATE: "1"
 jobs:
   windows:
     runs-on: windows-latest
     timeout-minutes: 45
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - name: Tests
@@ -44,7 +58,10 @@ jobs:
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
-          & $iscc installer\soundboard.iss
+          # Version kommt aus Cargo.toml, so passen Programm, Installer und Release immer zusammen
+          $v = (Select-String -Path crates\app\Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          "VERSION=$v" | Out-File -Append $env:GITHUB_ENV
+          & $iscc "/DVersion=$v" installer\soundboard.iss
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Get-ChildItem dist | ForEach-Object { "{0} {1:N1} MB {2}" -f $_.Name, ($_.Length/1MB), (Get-FileHash $_).Hash }
       - name: Bildschirmfotos
@@ -57,6 +74,18 @@ jobs:
           $p = Start-Process target-shot\release\Decoy.exe -PassThru; if (-not $p.WaitForExit(60000)) { Stop-Process $p }
       - uses: actions/upload-artifact@v4
         with: { name: Decoy-Setup, path: dist/*.exe, if-no-files-found: error }
+      - name: Als Update veröffentlichen
+        if: github.event_name == 'workflow_dispatch' && inputs.veroeffentlichen
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTIZEN: ${{ inputs.notizen }}
+        run: |
+          $f = "Decoy-Setup-$env:VERSION.exe"
+          $h = (Get-FileHash "dist\$f" -Algorithm SHA256).Hash.ToLower()
+          "$h  $f" | Out-File -Encoding ascii -NoNewline "dist\$f.sha256"
+          $n = if ($env:NOTIZEN) { $env:NOTIZEN } else { "Decoy $env:VERSION" }
+          gh release create "v$env:VERSION" "dist\$f" "dist\$f.sha256" --title "Decoy $env:VERSION" --notes "$n" --target $env:GITHUB_SHA
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: Bildschirmfotos, path: shots, if-no-files-found: ignore }

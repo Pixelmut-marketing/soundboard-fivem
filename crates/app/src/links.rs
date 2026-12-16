@@ -26,20 +26,20 @@ pub fn valid_url(u: &str) -> Option<String> {
     (host.contains('.') && u.len() < 2000 && !u.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"')).then(|| u.to_string())
 }
 
-fn quiet(cmd: &mut Command) -> &mut Command {
+pub(crate) fn quiet(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
     { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000 | 0x0000_0040); } // ohne Fenster, IDLE_PRIORITY_CLASS
     cmd.stdin(Stdio::null())
 }
-fn curl() -> PathBuf {
+pub(crate) fn curl() -> PathBuf {
     if cfg!(windows) { PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32").join("curl.exe") } else { "/usr/bin/curl".into() }
 }
-fn fetch(url: &str, to: &Path) -> Result<(), String> {
+pub(crate) fn fetch(url: &str, to: &Path) -> Result<(), String> {
     let o = quiet(Command::new(curl()).args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "20", "--retry", "2", "-o"]).arg(to).arg(url))
         .stderr(Stdio::piped()).output().map_err(|e| format!("Download nicht möglich: {e}"))?;
     if o.status.success() { Ok(()) } else { let _ = fs::remove_file(to); Err(format!("Download fehlgeschlagen. {}", String::from_utf8_lossy(&o.stderr).trim())) }
 }
-fn sha(p: &Path) -> Result<String, String> {
+pub(crate) fn sha(p: &Path) -> Result<String, String> {
     let mut f = fs::File::open(p).map_err(|e| e.to_string())?;
     let (mut h, mut b) = (Sha256::new(), vec![0u8; 65536]);
     loop { let n = f.read(&mut b).map_err(|e| e.to_string())?; if n == 0 { break } h.update(&b[..n]); }
