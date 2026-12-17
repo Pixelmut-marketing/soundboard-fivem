@@ -203,6 +203,7 @@ fn tick(seen: &mut Seen) {
 
 fn create() -> Result<(), slint::PlatformError> {
     let w = AppWindow::new()?;
+    w.set_version(env!("CARGO_PKG_VERSION").into());
     w.global::<T>().set_font(s(FONT));
     w.set_hotkeys(hotkeys::AVAILABLE);
     let sounds = Rc::new(VecModel::default());
@@ -375,7 +376,7 @@ fn shots() {
     let t = Box::leak(Box::new(Timer::default()));
     // Name, Breite, Höhe, Einrichten offen, Sound bearbeiten, Stimme anpassen, hell
     let views: &[(&str, u32, u32, i32, bool, bool, bool)] = &[("haupt", 1240, 780, 0, false, false, false), ("musik-laeuft", 1240, 780, 0, false, false, false),
-        ("sound-bearbeiten", 1240, 780, 0, true, false, false), ("feinabstimmung", 1240, 780, 0, false, true, false), ("einrichten", 1240, 780, 3, false, false, false),
+        ("sound-bearbeiten", 1240, 780, 0, true, false, false), ("feinabstimmung", 1240, 780, 0, false, true, false), ("einrichten", 1240, 780, 3, false, false, false), ("einrichten-unten", 1240, 780, 3, false, false, false),
         ("klein", 1000, 620, 0, false, false, false), ("gross", 1920, 1080, 0, false, false, false), ("hell", 1240, 780, 0, false, false, true)];
     t.start(TimerMode::Repeated, Duration::from_millis(500), move || {
         let i = step.get();
@@ -386,6 +387,7 @@ fn shots() {
         match shoot {
             0 => {
                 w.window().set_size(slint::LogicalSize::new(v.1 as f32, v.2 as f32));
+                w.set_setup_bottom(v.0 == "einrichten-unten");
                 w.set_view(v.3); w.set_editing(v.4); w.set_tuning(v.5); w.global::<T>().set_light(v.6);
                 if v.4 { w.invoke_select_sound(1); }
                 // Laufende Musik nur für das Foto vorgeben

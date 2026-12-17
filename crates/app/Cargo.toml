@@ -1,6 +1,6 @@
 [package]
 name = "soundboard"
-version = "0.1.10"
+version = "0.1.11"
 edition = "2024"
 
 # Das Programm heißt Decoy; das Paket behält seinen alten Namen
