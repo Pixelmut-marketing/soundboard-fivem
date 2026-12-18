@@ -1,5 +1,4 @@
 import { T, Txt, Head, Btn, Switch, Fader, Field, KeyBtn, Ico, Badge, Tab, Label, Rail } from "base.slint";
-import { AboutSlint, Palette } from "std-widgets.slint";
 export { T }
 
 export struct SoundItem { id: int, name: string, key: string, time: string, progress: float, playing: bool }
@@ -284,10 +283,6 @@ export component AppWindow inherits Window {
     }
 
     // „Taste festlegen“ gilt nur, solange das Fenster dazu offen ist. Sonst würde die nächste Taste im Spiel belegt.
-    // Das Slint-Logo im Einrichten-Fenster richtet sich nach Hell und Dunkel von Decoy, nicht nach Windows
-    property <bool> is-light: T.light;
-    changed is-light => { Palette.color-scheme = root.is-light ? ColorScheme.light : ColorScheme.dark; }
-    init => { Palette.color-scheme = T.light ? ColorScheme.light : ColorScheme.dark; }
     function drop-capture() { if (root.capture != "") { root.capture-key(""); } }
     changed editing => { if (!root.editing) { root.drop-capture(); } }
     changed tuning => { if (!root.tuning) { root.drop-capture(); } }
@@ -792,12 +787,8 @@ export component AppWindow inherits Window {
                 // Installierte Version, ganz unten
                 Rectangle { height: 1px; background: T.line; }
                 HorizontalLayout {
-                    padding-top: 16px; spacing: 16px;
-                    VerticalLayout { horizontal-stretch: 1; alignment: center; spacing: 2px;
-                        Txt { text: "Decoy " + root.version; color: T.dim; }
-                        Txt { text: "Kostenlos, ohne Konto und ohne Datensammlung."; font-size: 12px; color: T.faint; } }
-                    VerticalLayout { alignment: center; Btn { framed: true; text: "Lizenzen und Hinweise"; clicked => { root.action("licenses"); } } }
-                    AboutSlint { width: 150px; height: 108px; }
+                    padding-top: 16px; alignment: center;
+                    Txt { text: "Decoy " + root.version; color: T.dim; vertical-alignment: center; }
                 }
             }
         }

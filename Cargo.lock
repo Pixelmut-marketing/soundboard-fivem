@@ -4295,7 +4295,7 @@ dependencies = [
 
 [[package]]
 name = "soundboard"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "cpal",
  "ed25519-dalek",

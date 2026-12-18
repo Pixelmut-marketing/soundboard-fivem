@@ -271,10 +271,6 @@ fn create() -> Result<(), slint::PlatformError> {
             Some(p) => open_file(&p),
             None => send(Msg::Status("Die Plugin-Datei fehlt. Bitte Decoy neu installieren.".into())),
         },
-        "licenses" => match beside("Lizenzen.txt") {
-            Some(p) => open_file(&p),
-            None => send(Msg::Status("Die Lizenzdatei fehlt. Bitte Decoy neu installieren.".into())),
-        },
         "save-rec" => if let Some(p) = rfd::FileDialog::new().set_file_name("testaufnahme.wav").add_filter("WAV", &["wav"]).save_file() { send(Msg::SaveRecording(p)) },
         _ => {}
     });

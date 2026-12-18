@@ -50,23 +50,6 @@ Gibt es eine neue Version, erscheint in Decoy oben ein Knopf. Ein Klick lädt, p
 | Ein Link lädt nicht mehr | Unter Einrichten, Schritt „Links“, auf „Aktualisieren“ |
 | Decoy ist weg, läuft aber noch | Es sitzt im Infobereich neben der Uhr. Ein neuer Start holt das Fenster zurück |
 
-## Datenschutz und Sicherheit
-
-- Kein Konto, keine Werbung, keine Statistik. Stimme und Aufnahmen bleiben auf deinem PC.
-- Tasten werden nur mit deinen belegten Tasten verglichen, nicht gespeichert, nicht verschickt. Decoy greift nicht in das Spiel ein.
-- Beim Start und alle sechs Stunden fragt Decoy bei GitHub nach einer neuen Version.
-- Der Anschluss für das Stream Deck ist nur vom eigenen PC erreichbar und weist Webseiten ab.
-- Alles liegt in `%APPDATA%\Soundboard`.
-
-## Was du beachten musst
-
-- Benutze nur Sounds und Musik, die du verwenden darfst. Audio aus YouTube-Links zu laden verstößt in der Regel gegen die Nutzungsbedingungen von YouTube.
-- Halte dich an die Regeln deines Servers. Manche verbieten Soundboards oder Stimmverzerrer.
-- Nimm niemanden heimlich auf und gib dich nicht als eine echte Person aus.
-- Decoy gehört nicht zu Rockstar Games, Cfx.re (FiveM), YouTube, VB-Audio oder Elgato.
-
-Die vollständigen [Hinweise](installer/hinweise.txt) und [Lizenzen](installer/Lizenzen.txt) stehen auch im Programm unter Einrichten, ganz unten.
-
 ## Bestandteile
 
 [![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-light.svg)](https://slint.dev)
@@ -78,8 +61,8 @@ Virtuelles Mikrofon: [VB-CABLE](https://www.vb-cable.com) von VB-Audio (Donation
 
 - `crates/engine`: Audiokern ohne Plattformabhängigkeiten
 - `crates/app`: Programm (Geräte, Tasten, Links, Oberfläche)
-- `installer`: Inno Setup, Hinweise und Lizenzen
+- `installer`: Inno Setup
 - `streamdeck`: Plugin für das Elgato Stream Deck
 
-Testen mit `cargo test --release`, ohne Audiogeräte mit `SOUNDBOARD_NO_AUDIO=1`. Nach Änderungen an den Bibliotheken `python3 installer/lizenzen.py` ausführen.
+Testen mit `cargo test --release`, ohne Audiogeräte mit `SOUNDBOARD_NO_AUDIO=1`.
 </details>
