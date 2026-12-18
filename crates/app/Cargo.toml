@@ -1,6 +1,6 @@
 [package]
 name = "soundboard"
-version = "0.1.11"
+version = "0.1.12"
 edition = "2024"
 
 # Das Programm heißt Decoy; das Paket behält seinen alten Namen
@@ -18,6 +18,8 @@ rtrb = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+# Updates nur mit Pixelmut-Unterschrift (Ed25519), reines Rust
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize"] }
 rfd = { version = "0.18", default-features = false }
 slint = { version = "1.19", default-features = false, features = ["std", "compat-1-18", "backend-winit", "renderer-software", "system-tray"] }
 

@@ -1,6 +1,6 @@
 ; Inno Setup. Installiert nur für den angemeldeten Nutzer, ohne Administratorrechte.
 #ifndef Version
-#define Version "0.1.11"
+#define Version "0.1.12"
 #endif
 [Setup]
 AppId={{6C1C6A3E-6C0B-4B0E-9B55-0B6B4B6E5F11}
