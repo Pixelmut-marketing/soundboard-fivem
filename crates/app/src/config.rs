@@ -1,10 +1,14 @@
 //! Einstellungen und Bibliothek. Alles lokal, eine JSON-Datei.
 use engine::{fx::VoiceParams, mixer::Settings};
 use serde::{Deserialize, Serialize};
-use std::{fs, io, path::{Path, PathBuf}};
+use std::{fs, io::{self, Write}, path::{Path, PathBuf}};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub struct Key { pub vk: u16, #[serde(default)] pub ctrl: bool, #[serde(default)] pub alt: bool, #[serde(default)] pub shift: bool }
+impl Key {
+    /// Taste, mit der man nichts schreibt: F1 bis F24, Ziffernblock, Pause, Rollen, Medientasten
+    pub fn plain(&self) -> bool { matches!(self.vk, 0x70..=0x87 | 0x60..=0x6F | 0x13 | 0x91 | 0xB0..=0xB3) }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Sound { pub id: u32, pub name: String, #[serde(default)] pub page: String, #[serde(default)] pub db: f32, #[serde(default)] pub key: Option<Key>,
@@ -134,25 +138,37 @@ impl Config {
     pub fn new_id(&mut self) -> u32 { let i = self.next_id; self.next_id += 1; i }
     pub fn load(p: &Paths) -> Self {
         let f = p.config();
-        let Ok(t) = fs::read_to_string(&f) else { return Self::default() };
-        match serde_json::from_str::<Config>(&t) {
-            Ok(mut c) => {
-                if c.presets.is_empty() { c.presets = Preset::builtins() }
-                if c.version < VERSION { c.upgrade(p) }
-                c.next_id = c.next_id.max(1 + c.sounds.iter().map(|s| s.id).chain(c.songs.iter().map(|s| s.id)).max().unwrap_or(0));
-                c
+        let read = |f: &Path| fs::read(f).ok().and_then(|b| serde_json::from_slice::<Config>(&b).ok());
+        let mut c = if !f.exists() { Self::default() } else {
+            match read(&f) {
+                // Lesbarer Stand: als Sicherung aufheben, falls die Datei einmal beschädigt wird (Stromausfall, volle Platte)
+                Some(c) => { let _ = fs::copy(&f, p.backup()); Self::ready(c, p) }
+                None => {
+                    // Beschädigte Datei aufheben statt überschreiben, dann den letzten guten Stand nehmen
+                    let _ = fs::rename(&f, f.with_extension("defekt.json"));
+                    read(&p.backup()).map(|c| Self::ready(c, p)).unwrap_or_default()
+                }
             }
-            Err(_) => {
-                // Beschädigte Datei aufheben statt überschreiben
-                let _ = fs::rename(&f, f.with_extension("defekt.json"));
-                Self::default()
-            }
-        }
+        };
+        // Neue Nummern nie auf vorhandene Dateien legen, auch wenn die Einstellungen neu beginnen
+        c.next_id = c.next_id.max(p.highest_id().saturating_add(1));
+        c
+    }
+    /// Gelesene Einstellungen auf den heutigen Stand bringen
+    fn ready(mut c: Self, p: &Paths) -> Self {
+        if c.presets.is_empty() { c.presets = Preset::builtins() }
+        if c.version < VERSION { c.upgrade(p) }
+        c.next_id = c.next_id.max(1 + c.sounds.iter().map(|s| s.id).chain(c.songs.iter().map(|s| s.id)).max().unwrap_or(0));
+        c
     }
     pub fn save(&self, p: &Paths) -> io::Result<()> {
         let f = p.config();
         let t = f.with_extension("tmp");
-        fs::write(&t, serde_json::to_string_pretty(self)?)?;
+        // Erst ganz auf der Platte, dann tauschen: auch nach einem Stromausfall gibt es immer einen vollständigen Stand
+        let mut o = fs::File::create(&t)?;
+        o.write_all(serde_json::to_string_pretty(self)?.as_bytes())?;
+        o.sync_all()?;
+        drop(o);
         fs::rename(t, f)
     }
 }
@@ -171,6 +187,12 @@ impl Paths {
         Ok(p)
     }
     pub fn config(&self) -> PathBuf { self.root.join("config.json") }
+    pub fn backup(&self) -> PathBuf { self.root.join("config.sicherung.json") }
+    /// Höchste Nummer unter den gespeicherten Sounds und Titeln
+    fn highest_id(&self) -> u32 {
+        ["sounds", "songs"].iter().filter_map(|d| fs::read_dir(self.root.join(d)).ok()).flatten().flatten()
+            .filter_map(|e| e.path().file_stem()?.to_str()?.parse::<u32>().ok()).max().unwrap_or(0)
+    }
     pub fn sound(&self, id: u32) -> PathBuf { self.root.join("sounds").join(format!("{id}.sbc")) }
     pub fn song(&self, id: u32) -> PathBuf { self.root.join("songs").join(format!("{id}.sbc")) }
     pub fn tools(&self) -> PathBuf { self.root.join("tools") }
@@ -181,6 +203,30 @@ pub fn stem(p: &Path) -> String { p.file_stem().map(|s| s.to_string_lossy().trim
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn beschaedigte_einstellungen_kommen_aus_der_sicherung() {
+        let root = std::env::temp_dir().join(format!("sb-config-sicherung{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for d in ["sounds", "songs"] { fs::create_dir_all(root.join(d)).unwrap(); }
+        let p = Paths { root };
+        let mut c = Config::default();
+        c.music_db = -7.0;
+        c.save(&p).unwrap();
+        assert_eq!(Config::load(&p).music_db, -7.0);
+        // Stromausfall beim Schreiben: leere Datei, Nullen oder halber Text
+        for bad in [&b""[..], &[0u8; 64], b"{\"music_db\":", &[0xff, 0xfe, 0x00]] {
+            fs::write(p.config(), bad).unwrap();
+            assert_eq!(Config::load(&p).music_db, -7.0);
+            assert!(p.config().with_extension("defekt.json").exists());
+            c.save(&p).unwrap();
+        }
+        // Ganz ohne lesbaren Stand: neue Nummern überschreiben keine vorhandenen Dateien
+        fs::write(p.sound(41), b"x").unwrap();
+        fs::write(p.config(), "{").unwrap();
+        fs::remove_file(p.backup()).unwrap();
+        assert_eq!(Config::load(&p).next_id, 42);
+        fs::remove_dir_all(&p.root).unwrap();
+    }
     #[test]
     fn alte_einstellungen_bekommen_neue_stimmen() {
         let root = std::env::temp_dir().join("sb-config-upgrade");

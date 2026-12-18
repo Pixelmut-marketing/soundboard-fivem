@@ -32,8 +32,10 @@ pub(crate) fn quiet(cmd: &mut Command) -> &mut Command {
     cmd.stdin(Stdio::null())
 }
 pub(crate) fn curl() -> PathBuf {
-    if cfg!(windows) { PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32").join("curl.exe") } else { "/usr/bin/curl".into() }
+    if cfg!(windows) { system32("curl.exe") } else { "/usr/bin/curl".into() }
 }
+/// Windows-Programme nur mit vollem Pfad starten, nie über den Suchpfad
+pub(crate) fn system32(name: &str) -> PathBuf { PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32").join(name) }
 pub(crate) fn fetch(url: &str, to: &Path) -> Result<(), String> {
     let o = quiet(Command::new(curl()).args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "20", "--retry", "2", "-o"]).arg(to).arg(url))
         .stderr(Stdio::piped()).output().map_err(|e| format!("Download nicht möglich: {e}"))?;

@@ -24,16 +24,18 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      # Fremde Bausteine auf einen festen Stand genagelt: ein gekaperter Versionsname kann so nichts einschleusen
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false }
       - name: Tests
         run: |
-          cargo test -p engine --release -- --nocapture --test-threads=1
-          cargo test -p soundboard --release -- --nocapture
+          cargo test --locked -p engine --release -- --nocapture --test-threads=1
+          cargo test --locked -p soundboard --release -- --nocapture
       - name: Taste im Hintergrund erkennen
         continue-on-error: true
-        run: cargo test -p soundboard --release -- --ignored --nocapture
+        run: cargo test --locked -p soundboard --release -- --ignored --nocapture
       - name: Programm
-        run: cargo build -p soundboard --release
+        run: cargo build --locked -p soundboard --release
       - name: Messen (ohne Audiogerät)
         shell: pwsh
         run: |
@@ -47,6 +49,18 @@ jobs:
             "{0}: privat {1:N1} MB, Arbeitssatz {2:N1} MB, CPU {3:N0} ms in 20 s" -f $mode, ($p.PrivateMemorySize64/1MB), ($p.WorkingSet64/1MB), ($p.TotalProcessorTime.TotalMilliseconds - $c)
             Stop-Process $p; Start-Sleep 1
           }
+      - name: Zweiter Start holt das Fenster zurück
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $env:SOUNDBOARD_NO_AUDIO = "1"; $env:SOUNDBOARD_DIR = "$env:RUNNER_TEMP\sb3"; $env:SOUNDBOARD_HIDDEN = "1"
+          $p = Start-Process target\release\Decoy.exe -PassThru
+          Start-Sleep 5; $p.Refresh(); "vorher: Fenster $($p.MainWindowHandle)"
+          $q = Start-Process target\release\Decoy.exe -PassThru
+          Start-Sleep 4; $p.Refresh(); "nachher: Fenster $($p.MainWindowHandle), zweiter Start beendet: $($q.HasExited)"
+          $ok = $p.MainWindowHandle -ne 0 -and $q.HasExited
+          Stop-Process $p; if (-not $q.HasExited) { Stop-Process $q }
+          if (-not $ok) { throw "Fenster kam nicht zurück" }
       - name: Stream-Deck-Plugin
         shell: pwsh
         run: |
@@ -68,11 +82,11 @@ jobs:
         continue-on-error: true
         shell: pwsh
         run: |
-          cargo build -p soundboard --release --features shot --target-dir target-shot
+          cargo build --locked -p soundboard --release --features shot --target-dir target-shot
           New-Item -ItemType Directory -Force shots | Out-Null
           $env:SOUNDBOARD_NO_AUDIO = "1"; $env:SOUNDBOARD_DIR = "$env:RUNNER_TEMP\sb2"; $env:SHOT = "shots"
           $p = Start-Process target-shot\release\Decoy.exe -PassThru; if (-not $p.WaitForExit(60000)) { Stop-Process $p }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with: { name: Decoy-Setup, path: dist/*.exe, if-no-files-found: error }
       - name: Als Update veröffentlichen
         if: github.event_name == 'workflow_dispatch' && inputs.veroeffentlichen
@@ -86,6 +100,6 @@ jobs:
           "$h  $f" | Out-File -Encoding ascii -NoNewline "dist\$f.sha256"
           $n = if ($env:NOTIZEN) { $env:NOTIZEN } else { "Decoy $env:VERSION" }
           gh release create "v$env:VERSION" "dist\$f" "dist\$f.sha256" --title "Decoy $env:VERSION" --notes "$n" --target $env:GITHUB_SHA
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with: { name: Bildschirmfotos, path: shots, if-no-files-found: ignore }

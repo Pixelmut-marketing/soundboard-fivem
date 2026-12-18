@@ -39,7 +39,23 @@ fn find(id: &Option<String>, input: bool) -> Option<Device> {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Running { pub mic: Option<String>, pub headphones: Option<String>, pub cable: Option<String>, pub problem: Option<String> }
+pub struct Running { pub mic: Option<String>, pub headphones: Option<String>, pub cable: Option<String>, pub problem: Option<String>,
+    /// Kennungen der laufenden Geräte, um ein zurückgekehrtes Wunschgerät zu erkennen
+    pub mic_id: Option<String>, pub head_id: Option<String> }
+fn id_of(d: &Device) -> Option<String> { d.id().ok().map(|i| i.to_string()) }
+
+/// Läuft etwas nicht wie gewünscht (Gerät fehlt oder ein Ersatz springt ein)?
+pub fn lacking(mic: &Option<String>, head: &Option<String>, r: &Running) -> bool {
+    r.mic.is_none() || r.headphones.is_none() || r.cable.is_none() || (mic.is_some() && mic != &r.mic_id) || (head.is_some() && head != &r.head_id)
+}
+/// Würde ein Neustart der Geräte das beheben? Das gewählte Gerät ist wieder da, oder es gibt endlich eines.
+pub fn better(mic: &Option<String>, head: &Option<String>, r: &Running, d: &Devices) -> bool {
+    let gain = |want: &Option<String>, name: &Option<String>, id: &Option<String>, list: &[Dev]| match want {
+        Some(w) if list.iter().any(|x| &x.id == w) => id.as_ref() != Some(w),
+        _ => name.is_none() && !list.is_empty(),
+    };
+    gain(mic, &r.mic, &r.mic_id, &d.inputs) || gain(head, &r.headphones, &r.head_id, &d.outputs) || (r.cable.is_none() && d.cable.is_some())
+}
 
 pub struct Io { _streams: Vec<Stream>, pub broken: Arc<AtomicBool>, pub stats: Vec<Arc<LinkStats>>, pub running: Running }
 
@@ -156,7 +172,7 @@ pub fn start(mixer: Arc<Mutex<Mixer>>, mic: &Option<String>, head: &Option<Strin
                     _ => in_stream::<f32>(&d, c, tx, broken.clone(), dev.clone()),
                 };
                 match st.and_then(|s| s.play().map(|_| s)) {
-                    Ok(s) => { io._streams.push(s); io.running.mic = Some(d.to_string()); io.stats.push(rx.stats.clone()); Some(rx) }
+                    Ok(s) => { io._streams.push(s); io.running.mic = Some(d.to_string()); io.running.mic_id = id_of(&d); io.stats.push(rx.stats.clone()); Some(rx) }
                     Err(e) => { problems.push(format!("Mikrofon: {e}")); None }
                 }
             }
@@ -203,7 +219,7 @@ pub fn start(mixer: Arc<Mutex<Mixer>>, mic: &Option<String>, head: &Option<Strin
                 }
             }, &broken, Some(dev.clone()));
             match res.and_then(|s| s.play().map(|_| s)) {
-                Ok(s) => { io._streams.push(s); io.running.headphones = Some(d.to_string()); }
+                Ok(s) => { io._streams.push(s); io.running.headphones = Some(d.to_string()); io.running.head_id = id_of(d); }
                 Err(e) => problems.push(format!("Kopfhörer: {e}")),
             }
         }
@@ -220,7 +236,7 @@ pub fn start(mixer: Arc<Mutex<Mixer>>, mic: &Option<String>, head: &Option<Strin
             }
         }, &broken, Some(dev.clone()));
         match res.and_then(|s| s.play().map(|_| s)) {
-            Ok(s) => { io._streams.push(s); io.running.headphones = Some(d.to_string()); }
+            Ok(s) => { io._streams.push(s); io.running.headphones = Some(d.to_string()); io.running.head_id = id_of(&d); }
             Err(e) => problems.push(format!("Kopfhörer: {e}")),
         }
     } else { problems.push("Kein Kopfhörer gefunden".into()) }
@@ -269,6 +285,29 @@ mod tests {
             assert!((rms - 0.212).abs() < 0.006 && jump < 1.3);
             assert_eq!(stats.underruns.load(Relaxed), 0);
         }
+    }
+    /// Headset abgezogen und wieder eingesteckt, Ruhezustand, Kabel nachträglich installiert
+    #[test]
+    fn geraet_kommt_zurueck() {
+        let s = |x: &str| Some(x.to_string());
+        let dev = |x: &str| Dev { id: x.into(), name: x.into() };
+        let all = Devices { inputs: vec![dev("headset-mic"), dev("webcam")], outputs: vec![dev("headset"), dev("monitor")], cable: Some(dev("kabel")) };
+        let gone = Devices { inputs: vec![dev("webcam")], outputs: vec![dev("monitor")], cable: Some(dev("kabel")) };
+        let run = |m: Option<&str>, h: Option<&str>, c: Option<&str>| Running { mic: m.map(Into::into), mic_id: m.map(Into::into), headphones: h.map(Into::into), head_id: h.map(Into::into), cable: c.map(Into::into), problem: None };
+        let (m, h) = (s("headset-mic"), s("headset"));
+        // alles wie gewählt: nie nachsehen, nie neu starten
+        let ok = run(Some("headset-mic"), Some("headset"), Some("kabel"));
+        assert!(!lacking(&m, &h, &ok) && !better(&m, &h, &ok, &all));
+        // Ersatz läuft, Headset noch weg: warten. Wieder da: zurückwechseln
+        let repl = run(Some("webcam"), Some("monitor"), Some("kabel"));
+        assert!(lacking(&m, &h, &repl) && !better(&m, &h, &repl, &gone) && better(&m, &h, &repl, &all));
+        // Beim Aufwachen war gar nichts da
+        let none = run(None, None, Some("kabel"));
+        assert!(!better(&None, &None, &none, &Devices { cable: Some(dev("kabel")), ..Default::default() }) && better(&None, &None, &none, &gone));
+        // Standardgerät ohne eigene Wahl: ein neues Gerät allein ist kein Grund
+        assert!(!lacking(&None, &None, &repl) && !better(&None, &None, &repl, &all));
+        // VB-CABLE gerade erst installiert
+        assert!(better(&m, &h, &run(Some("headset-mic"), Some("headset"), None), &all));
     }
     #[test]
     fn kabel_wird_erkannt() {

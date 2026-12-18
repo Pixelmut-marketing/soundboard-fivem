@@ -1,9 +1,12 @@
-import { T, Txt, Head, Btn, Switch, Fader, Field, KeyBtn, Ico, Badge, Tab, Label } from "base.slint";
+import { T, Txt, Head, Btn, Switch, Fader, Field, KeyBtn, Ico, Badge, Tab, Label, Rail } from "base.slint";
+import { AboutSlint, Palette } from "std-widgets.slint";
 export { T }
 
 export struct SoundItem { id: int, name: string, key: string, time: string, progress: float, playing: bool }
 export struct PresetItem { index: int, name: string, note: string, key: string, active: bool }
 export struct SongItem { id: int, title: string, time: string, playing: bool }
+// Titel in der Auswahl, wenn die Liste voll ist; on: soll gelöscht werden
+export struct SongPick { id: int, title: string, time: string, playing: bool, on: bool }
 export struct DevItem { id: string, name: string, active: bool }
 export struct Edit { id: int, name: string, page: string, key: string, db: float }
 // kind: Nummer der mitgelieferten Stimme, -1 = eigene
@@ -206,6 +209,13 @@ export component AppWindow inherits Window {
     /// Grundzustand ohne Effekt (Klar), als eigener Knopf über den Effekten
     in property <PresetItem> clean;
     in property <[SongItem]> songs;
+    in property <int> song-max: 20;
+    /// Liste voll: welche Titel weichen für pick-link? Mindestens pick-need müssen gewählt sein
+    in property <bool> picking;
+    in property <[SongPick]> picks;
+    in property <int> pick-count;
+    in property <int> pick-need: 1;
+    in property <string> pick-link;
     in property <Edit> edit;
     in property <Voice> voice;
     in property <Mix> mix;
@@ -251,6 +261,8 @@ export component AppWindow inherits Window {
     callback stop-all;
     callback mute;
     callback link(string);
+    callback pick-song(int);
+    callback pick-done(bool);
     callback play-song(int);
     callback remove-song(int);
     callback music(string);
@@ -271,11 +283,23 @@ export component AppWindow inherits Window {
         root.view = on ? 3 : 0;
     }
 
+    // „Taste festlegen“ gilt nur, solange das Fenster dazu offen ist. Sonst würde die nächste Taste im Spiel belegt.
+    // Das Slint-Logo im Einrichten-Fenster richtet sich nach Hell und Dunkel von Decoy, nicht nach Windows
+    property <bool> is-light: T.light;
+    changed is-light => { Palette.color-scheme = root.is-light ? ColorScheme.light : ColorScheme.dark; }
+    init => { Palette.color-scheme = T.light ? ColorScheme.light : ColorScheme.dark; }
+    function drop-capture() { if (root.capture != "") { root.capture-key(""); } }
+    changed editing => { if (!root.editing) { root.drop-capture(); } }
+    changed tuning => { if (!root.tuning) { root.drop-capture(); } }
+    changed view => { if (root.view != 3) { root.drop-capture(); } }
+
     // Signallinie: was die anderen hören
     Rectangle { x: 0; y: 0; width: 100%; height: 3px; background: T.line; }
     Rectangle { x: 0; y: 0; height: 3px; width: parent.width * min(1, root.out-level); background: root.muted ? T.danger : T.accent; }
 
     VerticalLayout {
+        // feste Lage: die Fensterhöhe hängt so nicht am Inhalt, der selbst nach der Fensterhöhe fragt
+        x: 0; y: 0; width: 100%; height: 100%;
         padding-top: 3px;
         // Kopf: was gerade im Spiel ankommt, und die Notschalter
         HorizontalLayout {
@@ -491,15 +515,29 @@ export component AppWindow inherits Window {
                     }
                 }
                 Rectangle { height: 10px; }
-                Cap { text: "DEINE TITEL"; }
-                Rectangle {
+                // Zählt mit: hängt direkt an der Liste, stimmt also nach jedem Laden und Löschen
+                HorizontalLayout {
+                    height: 30px;
+                    Cap { text: "DEINE TITEL"; horizontal-stretch: 1; }
+                    Txt { font-size: 12px; horizontal-alignment: right; color: root.songs.length >= root.song-max ? T.accent : T.faint;
+                        text: root.songs.length + " von " + root.song-max + " Titeln"; }
+                }
+                tl := Rectangle {
                     vertical-stretch: 1;
                     min-height: 42px;
                     clip: true;
-                    Flickable {
-                        content-height: root.songs.length * 42px;
+                    // Passen nicht alle Titel hinein: Griff rechts, und die Liste läuft dort weich aus, wo es weitergeht
+                    property <length> content: root.songs.length * 42px;
+                    property <bool> more: self.content > self.height + 1px;
+                    property <length> fade: min(30px, self.height / 4);
+                    // Titel gelöscht oder Fenster größer: nicht hinter dem Ende der Liste stehen bleiben
+                    function settle() { sl.content-y = min(0px, max(sl.content-y, self.height - self.content)); }
+                    changed height => { self.settle(); }
+                    changed content => { self.settle(); }
+                    sl := Flickable {
+                        content-height: tl.content;
                         for s[i] in root.songs: Rectangle {
-                            y: i * 42px; height: 42px; width: parent.width;
+                            x: 0; y: i * 42px; height: 42px; width: parent.width - (tl.more ? 12px : 0px);
                             border-radius: 8px;
                             background: st.has-hover || sr.has-hover ? T.hover : transparent;
                             Rectangle { x: 6px; y: 9px; width: 24px; height: 24px; border-radius: 12px;
@@ -514,6 +552,11 @@ export component AppWindow inherits Window {
                                 sr := TouchArea { mouse-cursor: pointer; clicked => { root.remove-song(s.id); } } }
                         }
                     }
+                    Rectangle { x: 0; y: 0; height: tl.fade; width: tl.width - 12px; background: @linear-gradient(180deg, T.bg, T.bg.transparentize(1));
+                        opacity: tl.more && sl.content-y < -1px ? 1 : 0; animate opacity { duration: 160ms; } }
+                    Rectangle { x: 0; y: tl.height - tl.fade; height: tl.fade; width: tl.width - 12px; background: @linear-gradient(0deg, T.bg, T.bg.transparentize(1));
+                        opacity: tl.more && sl.content-y > tl.height - tl.content + 1px ? 1 : 0; animate opacity { duration: 160ms; } }
+                    if tl.more: Rail { x: tl.width - self.width; y: 0; height: tl.height; view: tl.height; content: tl.content; pos <=> sl.content-y; }
                     if root.songs.length == 0: Txt { y: 0; height: 40px; width: 100%; color: T.faint; font-size: 13px; wrap: word-wrap; vertical-alignment: top;
                         text: "Noch keine Titel. Was du lädst, bleibt hier und startet beim nächsten Mal sofort."; }
                 }
@@ -527,6 +570,53 @@ export component AppWindow inherits Window {
                 if root.height >= 700px: Txt { width: 100%; color: T.faint; font-size: 12px; wrap: word-wrap;
                     text: "Damit FiveM die Musik nicht als Störgeräusch wegfiltert: im FiveM-Hauptmenü unter Einstellungen die Rauschunterdrückung im Sprachchat ausschalten."; }
             }
+        }
+    }
+
+    // ── Titelliste voll: was weicht? ──
+    if root.picking: Modal {
+        w: 480px; h: min(root.height - 48px, 640px);
+        close => { root.pick-done(false); }
+        VerticalLayout {
+            x: 0; y: 0; width: 100%; height: 100%;
+            padding: 24px; padding-top: 12px; padding-bottom: 20px;
+            PanelHead { text: "Deine Titelliste ist voll"; close => { root.pick-done(false); } }
+            Txt { color: T.dim; wrap: word-wrap; vertical-alignment: top;
+                text: "Decoy bewahrt " + root.song-max + " Titel auf. Wähle aus, was für den neuen gelöscht werden soll, gern auch mehrere. Gelöscht wird erst, wenn der neue Titel fertig geladen ist."; }
+            Txt { height: 30px; font-size: 12px; color: T.faint; text: "Neu: " + root.pick-link; }
+            pl := Rectangle {
+                vertical-stretch: 1;
+                clip: true;
+                property <length> content: root.picks.length * 42px;
+                property <bool> more: self.content > self.height + 1px;
+                function settle() { pf.content-y = min(0px, max(pf.content-y, self.height - self.content)); }
+                changed height => { self.settle(); }
+                changed content => { self.settle(); }
+                pf := Flickable {
+                    content-height: pl.content;
+                    for s[i] in root.picks: Rectangle {
+                        x: 0; y: i * 42px; height: 40px; width: parent.width - (pl.more ? 14px : 0px);
+                        border-radius: 8px;
+                        background: s.on ? T.danger.with-alpha(0.12) : pt.has-hover ? T.hover : transparent;
+                        animate background { duration: 90ms; }
+                        Rectangle { x: 10px; y: 10px; width: 20px; height: 20px; border-radius: 5px;
+                            background: s.on ? T.danger : transparent; border-width: s.on ? 0px : 1.5px; border-color: pt.has-hover ? T.dim : T.faint;
+                            if s.on: Ico { x: 3px; y: 3px; kind: "check"; tint: T.bg; } }
+                        Txt { x: 42px; width: parent.width - 42px - 56px - (s.playing ? 80px : 0px); height: 100%; text: s.title; }
+                        if s.playing: Txt { x: parent.width - 136px; width: 80px; height: 100%; horizontal-alignment: right; font-size: 12px; color: T.accent; text: "läuft gerade"; }
+                        Txt { x: parent.width - 52px; width: 42px; height: 100%; text: s.time; color: T.dim; font-size: 12px; horizontal-alignment: right; }
+                        pt := TouchArea { mouse-cursor: pointer; clicked => { root.pick-song(s.id); } }
+                    }
+                }
+                if pl.more: Rail { x: pl.width - self.width; y: 0; height: pl.height; view: pl.height; content: pl.content; pos <=> pf.content-y; }
+            }
+            Rectangle { height: 1px; background: T.line; }
+            Rectangle { height: 14px; }
+            HorizontalLayout { spacing: 8px;
+                Txt { horizontal-stretch: 1; font-size: 13px; color: T.dim;
+                    text: root.pick-count == 0 ? "Noch nichts gewählt" : root.pick-count == 1 ? "1 Titel gewählt" : root.pick-count + " Titel gewählt"; }
+                Btn { text: "Nicht laden"; clicked => { root.pick-done(false); } }
+                Btn { primary: true; enabled: root.pick-count >= root.pick-need; text: "Löschen und laden"; clicked => { root.pick-done(true); } } }
         }
     }
 
@@ -620,7 +710,7 @@ export component AppWindow inherits Window {
             x: 0; y: 0; width: 100%; height: 100%;
             content-height: sv.preferred-height;
             // nur für Bildschirmfotos: ganz nach unten scrollen
-            viewport-y: root.setup-bottom ? min(0px, self.height - self.viewport-height) : 0px;
+            content-y: root.setup-bottom ? min(0px, self.height - self.content-height) : 0px;
             sv := VerticalLayout {
                 x: 0; y: 0; width: parent.width;
                 padding: 28px; padding-top: 14px;
@@ -702,8 +792,12 @@ export component AppWindow inherits Window {
                 // Installierte Version, ganz unten
                 Rectangle { height: 1px; background: T.line; }
                 HorizontalLayout {
-                    padding-top: 16px; alignment: center;
-                    Txt { text: "Decoy " + root.version; color: T.dim; vertical-alignment: center; }
+                    padding-top: 16px; spacing: 16px;
+                    VerticalLayout { horizontal-stretch: 1; alignment: center; spacing: 2px;
+                        Txt { text: "Decoy " + root.version; color: T.dim; }
+                        Txt { text: "Kostenlos, ohne Konto und ohne Datensammlung."; font-size: 12px; color: T.faint; } }
+                    VerticalLayout { alignment: center; Btn { framed: true; text: "Lizenzen und Hinweise"; clicked => { root.action("licenses"); } } }
+                    AboutSlint { width: 150px; height: 108px; }
                 }
             }
         }

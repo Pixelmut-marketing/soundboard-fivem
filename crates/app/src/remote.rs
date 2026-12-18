@@ -35,6 +35,16 @@ pub fn start(tx: Sender<Msg>, board: Arc<Board>) {
     let _ = std::thread::Builder::new().name("stream-deck".into()).spawn(move || serve(l, tx, board, PORT));
 }
 
+/// Decoy läuft schon (oft unsichtbar im Infobereich): das laufende Programm bitten, sein Fenster zu zeigen
+pub fn show_running() -> std::io::Result<()> {
+    let mut s = TcpStream::connect_timeout(&([127, 0, 0, 1], PORT).into(), Duration::from_secs(1))?;
+    s.set_read_timeout(Some(Duration::from_secs(2)))?;
+    s.set_write_timeout(Some(Duration::from_secs(2)))?;
+    write!(s, "POST /show HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nX-Soundboard: 1\r\nContent-Length: 0\r\n\r\n")?;
+    let _ = s.read(&mut [0; 256]);
+    Ok(())
+}
+
 fn serve(l: TcpListener, tx: Sender<Msg>, board: Arc<Board>, port: u16) {
     let open = Arc::new(AtomicUsize::new(0));
     for s in l.incoming().flatten() {
@@ -88,6 +98,7 @@ fn handle(mut s: TcpStream, tx: &Sender<Msg>, board: &Board, port: u16) -> std::
             let (v, json) = board.wait(known, WAIT);
             return reply(s, "200 OK", &format!(r#"{{"v":{v},"board":{json}}}"#));
         }
+        ["show"] => { crate::show(); return reply(s, "200 OK", r#"{"ok":true}"#) }
         ["sound", id] => id.parse().ok().map(Msg::Play),
         ["sound", id, "stop"] => id.parse().ok().map(Msg::StopSound),
         ["sound", id, "toggle"] => id.parse().ok().map(Msg::ToggleSound),
@@ -146,6 +157,8 @@ mod tests {
             let got = match m { Msg::MusicRestart => "restart", Msg::MusicToggle => "toggle", Msg::MusicStop => "stop", Msg::PlaySong(4) => "song", Msg::PresetOff => "off", Msg::StopAll => "all", _ => "?" };
             assert_eq!(got, want);
         }
+        // Zweiter Start: Fenster zeigen, ohne etwas abzuspielen
+        assert!(post(port, "/show").contains("200 OK") && rx.try_recv().is_err());
         // Webseiten und fremde Namen kommen nicht durch
         let web = ask(port, &format!("POST /sound/7 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Soundboard: 1\r\nOrigin: https://example.com\r\n\r\n"));
         assert!(web.contains("403"));

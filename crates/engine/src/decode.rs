@@ -7,6 +7,11 @@ use symphonia::core::{codecs::audio::AudioDecoderOptions, errors::Error as SErr,
 
 pub const HEADER: u64 = 32;
 const MAGIC: &[u8; 8] = b"SBCACHE1";
+/// Nur echte Abtastraten. Eine manipulierte Datei könnte sonst mit 1 Hz die Platte oder mit Milliarden Hz den
+/// Arbeitsspeicher füllen (Größe der Filtertabelle hängt an der Rate).
+const RATES: std::ops::RangeInclusive<u32> = 4_000..=768_000;
+/// Längste Datei: 3 Stunden, umgewandelt rund 2 GB. Schutz vor kleinen Dateien, die sich riesig entpacken.
+pub const MAX_SECONDS: u64 = 3 * 3600;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Info { pub frames: u64, pub lufs: f32, pub peak: f32 }
@@ -21,7 +26,7 @@ impl Info {
 }
 
 #[derive(Debug)]
-pub enum Error { Io(io::Error), Unsupported, Empty, Broken }
+pub enum Error { Io(io::Error), Unsupported, Empty, Broken, TooLong }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -29,10 +34,11 @@ impl std::fmt::Display for Error {
             Error::Unsupported => f.write_str("Dieses Audioformat wird nicht unterstützt."),
             Error::Empty => f.write_str("Die Datei enthält keinen Ton."),
             Error::Broken => f.write_str("Die Datei ist beschädigt."),
+            Error::TooLong => write!(f, "Die Datei ist länger als {} Stunden.", MAX_SECONDS / 3600),
         }
     }
 }
-impl From<io::Error> for Error { fn from(e: io::Error) -> Self { Error::Io(e) } }
+impl From<io::Error> for Error { fn from(e: io::Error) -> Self { if e.kind() == io::ErrorKind::FileTooLarge { Error::TooLong } else { Error::Io(e) } } }
 
 struct Sink { w: BufWriter<File>, loud: Loudness, frames: u64, peak: f32, scale: f32 }
 impl Sink {
@@ -69,7 +75,11 @@ fn decode_all(src: &Path, mut out: impl FnMut([f32; 2]) -> io::Result<()>) -> Re
     let id = track.id;
 
     let mut frames = 0u64;
-    let mut emit = |f: [f32; 2]| { frames += 1; out(f.map(|v| if v.is_finite() { v } else { 0.0 })) };
+    let mut emit = |f: [f32; 2]| {
+        frames += 1;
+        if frames > MAX_SECONDS * RATE as u64 { return Err(io::ErrorKind::FileTooLarge.into()) }
+        out(f.map(|v| if v.is_finite() { v } else { 0.0 }))
+    };
     let mut buf: Vec<f32> = Vec::new();
     let mut q: VecDeque<[f32; 2]> = VecDeque::new();
     let mut rs: Option<(Resampler<2>, f64)> = None;
@@ -90,6 +100,7 @@ fn decode_all(src: &Path, mut out: impl FnMut([f32; 2]) -> io::Result<()>) -> Re
         // Wechselnde Rate mitten im Strom: das ist kein sauberes Audio, sondern falsch erkannter Inhalt
         if rate != 0 && r != rate { return Err(Error::Broken) }
         if rate == 0 {
+            if !RATES.contains(&r) { return Err(Error::Broken) }
             rate = r;
             if r != RATE { let k = r as f64 / RATE as f64; rs = Some((Resampler::new(64, k), k)); }
         }

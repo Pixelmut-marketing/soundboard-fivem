@@ -13,13 +13,21 @@ pub enum Toggle { SelfListen, Echo, Gate, AutoLevel, Duck, Light, CloseToTray }
 #[derive(Clone, Copy, Debug)]
 pub enum Param { Pitch, Formant, LowCut, HighCut, Drive, Presence, Noise, Squelch, Rotor, Compress, Gain, Body, Horn, Space, Device }
 
+/// So viele Titel bewahrt Decoy auf. Ist es voll, entscheidet der Nutzer, was weicht.
+pub const MAX_SONGS: usize = 20;
+/// So lange wartet „Taste festlegen“ höchstens, damit nie eine Taste aus dem Spiel dafür gehalten wird
+const CAPTURE: Duration = Duration::from_secs(15);
+
 pub enum Msg {
     Key(Key), Capture(Option<Target>), ClearKey(Target),
     Play(u32), Preview(u32), StopAll, Mute,
     /// Einen laufenden Sound vorzeitig beenden; `ToggleSound`: läuft er, stoppen, sonst abspielen
     StopSound(u32), ToggleSound(u32),
     Import(Vec<PathBuf>), Imported(String, Result<(u32, f32), String>), Rename(u32, String), Page(u32, String), SoundDb(u32, f32), Remove(u32),
-    Link(String), LinkDone(String, Result<(u32, String, f32), String>), InstallTools, ToolsDone(Result<(), String>), Status(String),
+    /// `LinkDone`: Link, dafür zu löschende Titel, Ergebnis
+    Link(String), LinkDone(String, Vec<u32>, Result<(u32, String, f32), String>),
+    /// Antwort auf die Frage, welche Titel für den neuen weichen (oder doch keiner)
+    MakeRoom(Vec<u32>), LinkCancel, InstallTools, ToolsDone(Result<(), String>), Status(String),
     PlaySong(u32), RemoveSong(u32), MusicToggle, MusicStop, Seek(f32),
     /// Stream Deck: Song von vorne, Effekt beenden
     MusicRestart, PresetOff,
@@ -44,17 +52,21 @@ pub struct View {
     pub message: String, pub busy: bool, pub tools: bool, pub calibrating: bool, pub recording: bool, pub has_recording: bool, pub music: Option<(u32, bool)>,
     /// Stand beim Laden von Links, erscheint direkt unter dem Linkfeld
     pub link: String, pub linking: bool, pub installing: bool,
+    /// Link, der auf Platz wartet: die Liste ist voll, der Nutzer wählt, welche Titel weichen
+    pub full: Option<String>,
     /// Weg Kopfhörer → Mikrofon, wie ihn die Geräte melden (ms)
     pub route_ms: f32,
 }
 
 pub struct Core {
     paths: Paths, with_audio: bool, cfg: Config, h: Handle, mixer: Arc<Mutex<Mixer>>, io: Option<audio::Io>, streamer: Streamer,
-    heads: HashMap<u32, Arc<[i16]>>, live: Arc<Live>, voice: u32, muted: bool, capture: Option<Target>,
+    heads: HashMap<u32, Arc<[i16]>>, live: Arc<Live>, voice: u32, muted: bool, capture: Option<Target>, capture_since: Instant, full: Option<String>,
     devices: audio::Devices, message: String, link: String, linking: u32, jobs: u32, installing: bool, calibrating: bool, recording: bool, last_rec: Option<Vec<f32>>,
     tx: mpsc::Sender<Msg>, on_view: Box<dyn Fn(View) + Send>, dirty: bool,
     /// Nur der Stand fürs Stream Deck hat sich geändert (welche Sounds laufen): die Oberfläche bleibt, wie sie ist
-    board_dirty: bool, unsaved: Option<Instant>, retry: Instant, calib_since: Instant, resend: bool,
+    board_dirty: bool, unsaved: Option<Instant>, retry: Instant,
+    /// Letzte Suche nach fehlenden Geräten, und wie oft bei gleicher Geräteliste schon neu gestartet wurde
+    looked: Instant, tries: u32, idle: u32, calib_since: Instant, resend: bool,
     /// Gerätepaar, zu dem die Echo-Entfernung gerade gelernt hat
     echo_key: Option<String>,
     /// Zuletzt angezeigter Weg Kopfhörer → Mikrofon (µs)
@@ -75,14 +87,18 @@ pub fn start(paths: Paths, with_audio: bool, on_view: impl Fn(View) + Send + 'st
     if !cfg!(test) { remote::start(tx.clone(), board.clone()); }
     let (t2, l2) = (tx.clone(), live.clone());
     std::thread::Builder::new().name("core".into()).spawn(move || {
-        let mut c = Core { paths, with_audio, cfg, h, mixer: Arc::new(Mutex::new(m)), io: None, streamer: Streamer::start(), heads: HashMap::new(), live: l2, voice: 1, muted: false, capture: None,
+        let mut c = Core { paths, with_audio, cfg, h, mixer: Arc::new(Mutex::new(m)), io: None, streamer: Streamer::start(), heads: HashMap::new(), live: l2, voice: 1, muted: false, capture: None, capture_since: Instant::now(), full: None,
             devices: Default::default(), message: String::new(), link: String::new(), linking: 0, jobs: 0, installing: false, calibrating: false, recording: false, last_rec: None, tx: t2, on_view: Box::new(on_view),
-            dirty: true, board_dirty: false, unsaved: None, retry: Instant::now(), calib_since: Instant::now(), resend: false, echo_key: None, shown_route: 0, board };
+            dirty: true, board_dirty: false, unsaved: None, retry: Instant::now(), looked: Instant::now(), tries: 0, idle: 0, calib_since: Instant::now(), resend: false, echo_key: None, shown_route: 0, board };
         c.boot();
         c.run(rx);
+        DONE.store(true, Release);
     }).expect("Thread");
     (tx, live)
 }
+
+/// Der Kern hat nach `Quit` alles gesichert und die Geräte geschlossen
+pub static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn low_priority() {
     #[cfg(windows)]
@@ -114,6 +130,17 @@ impl Core {
         self.io = Some(audio::start(self.mixer.clone(), &self.cfg.mic, &self.cfg.headphones, &self.cfg.cable));
         self.retry = Instant::now();
         self.dirty = true;
+    }
+    /// Geräteliste neu lesen. Neu gestartet wird nur, wenn das Kabel kam oder ging oder ein fehlendes Gerät wieder da ist.
+    /// Lässt sich eines trotz Anwesenheit nicht öffnen, bleibt es bei drei Versuchen, bis sich die Liste ändert.
+    fn look(&mut self) {
+        self.looked = Instant::now();
+        self.idle += 1;
+        let d = audio::devices();
+        let cable = d.cable != self.devices.cable;
+        if d != self.devices { self.devices = d; self.tries = 0; self.idle = 0; self.dirty = true }
+        let better = self.io.as_ref().is_none_or(|i| audio::better(&self.cfg.mic, &self.cfg.headphones, &i.running, &self.devices));
+        if cable || (better && self.tries < 3) { self.tries += 1; self.restart(); self.apply() }
     }
     /// Gelerntes Echo für das bisherige Gerätepaar aufheben und das für das jetzige laden.
     /// Nur, solange kein Gerät läuft: so wartet der Tonweg nie auf den Mischer.
@@ -168,6 +195,11 @@ impl Core {
                 self.restart();
                 self.apply();
             }
+            // Abgezogenes Headset wieder eingesteckt oder nach dem Ruhezustand spät da: von selbst zurückholen.
+            // Läuft alles wie gewählt, wird nie nachgesehen. Bleibt es fünf Minuten weg, reicht alle 30 Sekunden.
+            if self.with_audio && !self.calibrating && !self.recording && self.looked.elapsed() > Duration::from_secs(if self.idle < 60 { 5 } else { 30 })
+                && self.io.as_ref().is_some_and(|i| !i.broken.load(Acquire) && audio::lacking(&self.cfg.mic, &self.cfg.headphones, &i.running)) { self.look() }
+            if self.capture.is_some() && self.capture_since.elapsed() > CAPTURE { self.capture = None; self.dirty = true }
             if self.resend && self.running() && self.h.cmd.slots() > 200 {
                 self.resend = false;
                 self.apply();
@@ -192,7 +224,7 @@ impl Core {
             cfg: self.cfg.clone(), devices: self.devices.clone(), running: self.io.as_ref().map(|i| i.running.clone()).unwrap_or_default(), muted: self.muted, capture: self.capture,
             message: self.message.clone(), busy: self.jobs > 0 || self.installing, tools: links::ready(&self.paths), calibrating: self.calibrating, recording: self.recording,
             has_recording: self.last_rec.is_some(), music: self.live.music.lock().unwrap().as_ref().map(|m| (m.song, m.paused)),
-            link: self.link.clone(), linking: self.linking > 0, installing: self.installing,
+            link: self.link.clone(), linking: self.linking > 0, installing: self.installing, full: self.full.clone(),
             route_ms: self.live.meters.route_us.load(Relaxed) as f32 / 1000.0,
         });
     }
@@ -308,18 +340,47 @@ impl Core {
             self.changed();
             return;
         }
+        // Beim Rennen und Ducken sind Umschalt oder Strg gedrückt. Ist die Kombination selbst nicht belegt, gilt bei
+        // F-Tasten, Ziffernblock und Medientasten die Taste allein. Tasten, mit denen man schreibt, bleiben genau.
+        if !self.fire(k) && (k.ctrl || k.shift) && !k.alt && k.plain() { self.fire(Key { vk: k.vk, ..Default::default() }); }
+    }
+    /// Funktion dieser Taste auslösen. Liefert false, wenn sie nicht belegt ist.
+    fn fire(&mut self, k: Key) -> bool {
         let k = Some(k);
         if self.cfg.key_stop == k { self.handle(Msg::StopAll) }
         else if self.cfg.key_mute == k { self.handle(Msg::Mute) }
         else if self.cfg.key_music == k { self.music_toggle() }
         else if let Some(i) = self.cfg.presets.iter().position(|p| p.key == k) { self.handle(Msg::Preset(i)) }
         else if let Some(id) = self.cfg.sounds.iter().find(|s| s.key == k).map(|s| s.id) { self.play_sound(id, false) }
+        else { return false }
+        true
+    }
+
+    /// Titel laden. `out` wird erst gelöscht, wenn der neue wirklich da ist.
+    fn load_link(&mut self, u: String, out: Vec<u32>) {
+        let id = self.cfg.new_id();
+        let (p, tx) = (self.paths.clone(), self.tx.clone());
+        self.jobs += 1;
+        self.linking += 1;
+        self.say_link("Lade den Titel komplett, das dauert ein paar Sekunden …");
+        std::thread::spawn(move || {
+            low_priority();
+            let r = links::load(&p, &u, id).and_then(|l| {
+                let r = decode::import(&l.file, &p.song(id)).map_err(|e| e.to_string()).and_then(|i| {
+                    if links::length_ok(l.seconds, i.seconds()) { Ok((id, l.title, i.seconds())) }
+                    else { let _ = std::fs::remove_file(p.song(id)); Err("Der Titel kam beschädigt an und wird nicht abgespielt. Bitte die Link-Komponente aktualisieren und erneut laden.".into()) }
+                });
+                let _ = std::fs::remove_file(&l.file);
+                r
+            });
+            let _ = tx.send(Msg::LinkDone(u.trim().to_string(), out, r));
+        });
     }
 
     fn handle(&mut self, m: Msg) {
         match m {
             Msg::Key(k) => self.key(k),
-            Msg::Capture(t) => { self.capture = t; self.dirty = true }
+            Msg::Capture(t) => { self.capture = t; self.capture_since = Instant::now(); self.dirty = true }
             Msg::ClearKey(t) => { if let Some(s) = self.key_slot(t) { *s = None } self.changed() }
             Msg::Play(id) => self.play_sound(id, false),
             Msg::StopSound(id) => self.stop_sound(id),
@@ -369,36 +430,32 @@ impl Core {
                 if !links::ready(&self.paths) { self.say_link("Für Links fehlt noch die Link-Komponente. Lade sie einmalig über den Knopf darunter."); return }
                 // Schon geladen: sofort spielen
                 if let Some(id) = self.cfg.songs.iter().find(|s| s.source == u.trim()).map(|s| s.id) { self.play_song(id, 0); return }
-                let id = self.cfg.new_id();
-                let (p, tx) = (self.paths.clone(), self.tx.clone());
-                self.jobs += 1;
-                self.linking += 1;
-                self.say_link("Lade den Titel komplett, das dauert ein paar Sekunden …");
-                std::thread::spawn(move || {
-                    low_priority();
-                    let r = links::load(&p, &u, id).and_then(|l| {
-                        let r = decode::import(&l.file, &p.song(id)).map_err(|e| e.to_string()).and_then(|i| {
-                            if links::length_ok(l.seconds, i.seconds()) { Ok((id, l.title, i.seconds())) }
-                            else { let _ = std::fs::remove_file(p.song(id)); Err("Der Titel kam beschädigt an und wird nicht abgespielt. Bitte die Link-Komponente aktualisieren und erneut laden.".into()) }
-                        });
-                        let _ = std::fs::remove_file(&l.file);
-                        r
-                    });
-                    let _ = tx.send(Msg::LinkDone(u.trim().to_string(), r));
-                });
+                // Voll: erst fragen, was weichen soll. Nichts verschwindet von selbst.
+                if self.cfg.songs.len() >= MAX_SONGS { self.full = Some(u.trim().to_string()); self.dirty = true; return }
+                self.load_link(u, vec![])
             }
-            Msg::LinkDone(source, r) => {
+            Msg::MakeRoom(out) => {
+                let Some(u) = self.full.take() else { return };
+                self.dirty = true;
+                let out: Vec<u32> = self.cfg.songs.iter().map(|s| s.id).filter(|i| out.contains(i)).collect();
+                // zu wenig ausgewählt: weiter fragen
+                if self.cfg.songs.len() - out.len() >= MAX_SONGS { self.full = Some(u); return }
+                self.load_link(u, out)
+            }
+            Msg::LinkCancel => if self.full.take().is_some() { self.say_link("Nicht geladen. Deine Titel sind alle noch da.") },
+            Msg::LinkDone(source, out, r) => {
                 self.jobs -= 1;
                 self.linking -= 1;
                 match r {
                     Ok((id, title, seconds)) => {
                         self.cfg.songs.insert(0, Song { id, title: title.clone(), source, seconds });
-                        // Speicherplatz begrenzen: die 20 letzten Titel bleiben
-                        while self.cfg.songs.len() > 20 { if let Some(s) = self.cfg.songs.pop() { let _ = std::fs::remove_file(self.paths.song(s.id)); } }
-                        self.say_link(format!("Geladen: {title}"));
+                        // Platz machen nur mit dem, was der Nutzer dafür ausgewählt hat (läuft einer davon, stoppt er)
+                        let n = out.len();
+                        for i in out { self.handle(Msg::RemoveSong(i)) }
+                        self.say_link(match n { 0 => format!("Geladen: {title}"), 1 => format!("Geladen: {title}. Ein Titel gelöscht."), n => format!("Geladen: {title}. {n} Titel gelöscht.") });
                         self.changed()
                     }
-                    Err(e) => self.say_link(e),
+                    Err(e) => self.say_link(if out.is_empty() { e } else { format!("{e} Deine Titel sind alle noch da.") }),
                 }
             }
             Msg::InstallTools => if !self.installing {
@@ -480,10 +537,8 @@ impl Core {
             }
             Msg::Refresh => {
                 if !self.with_audio { return }
-                let d = audio::devices();
-                let cable_new = d.cable != self.devices.cable;
-                if d != self.devices { self.devices = d; self.dirty = true }
-                if cable_new { self.restart(); self.apply() }
+                self.tries = 0;
+                self.look()
             }
             Msg::Calibrate => if !self.calibrating && self.io.as_ref().is_some_and(|i| i.running.mic.is_some() && i.running.headphones.is_some()) {
                 self.handle(Msg::StopAll);
@@ -568,12 +623,92 @@ mod tests {
         wait(&|v| v.message.contains("Kein Audiogerät"));
         tx.send(Msg::Quit).unwrap();
         std::thread::sleep(Duration::from_millis(400));
+        assert!(DONE.load(Acquire), "Beenden wartet auf das Sichern");
         let c = Config::load(&paths);
         assert_eq!((c.preset, c.key_stop, c.sounds.len()), (1, Some(f1), 1));
-        // Beschädigte Einstellungen werden aufgehoben
+        // Beschädigte Einstellungen werden aufgehoben, der letzte gute Stand kommt zurück
         std::fs::write(paths.config(), "{kaputt").unwrap();
-        assert_eq!(Config::load(&paths).sounds.len(), 0);
+        assert_eq!(Config::load(&paths).sounds.len(), 1);
         assert!(paths.config().with_extension("defekt.json").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Titelliste voll: Decoy fragt, löscht nie von selbst und erst dann, wenn der neue Titel wirklich da ist.
+    #[cfg(unix)]
+    #[test]
+    fn titel_auswahl_wenn_voll() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("sbvoll{}", std::process::id()));
+        for d in ["sounds", "songs", "tools", "tmp"] { std::fs::create_dir_all(root.join(d)).unwrap() }
+        let paths = Paths { root: root.clone() };
+        decode::write_wav(&root.join("lied.wav"), &vec![0.1; 48_000]).unwrap();
+        // Lader nachgestellt: legt die Datei dort ab, wo der echte sie ablegen würde; Links mit „kaputt“ scheitern
+        std::fs::write(root.join("tools/yt-dlp"), format!("#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in -o) o=\"$2\";; *kaputt*) echo unavailable >&2; exit 1;; esac; shift; done\ncp '{}' \"${{o%.*}}.wav\"\necho Neu\necho 1\n", root.join("lied.wav").display())).unwrap();
+        std::fs::set_permissions(root.join("tools/yt-dlp"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(root.join("tools/qjs"), "").unwrap();
+        let mut c = Config::default();
+        c.songs = (1..=19).map(|id| { std::fs::write(paths.song(id), "x").unwrap(); Song { id, title: format!("Titel {id}"), source: format!("https://a.b/{id}"), seconds: 1.0 } }).collect();
+        c.next_id = 20;
+        c.save(&paths).unwrap();
+        let (vt, vr) = mpsc::channel();
+        let (tx, _live) = start(paths.clone(), false, move |v| { let _ = vt.send(v); });
+        let wait = |f: &dyn Fn(&View) -> bool| { let t = Instant::now(); loop { if let Ok(v) = vr.recv_timeout(Duration::from_secs(5)) { if f(&v) { return v } } assert!(t.elapsed() < Duration::from_secs(8), "Zeit überschritten") } };
+        let ids = |v: &View| v.cfg.songs.iter().map(|s| s.id).collect::<Vec<_>>();
+        // Nummer 20 passt noch, ohne Frage
+        tx.send(Msg::Link("https://a.b/zwanzig".into())).unwrap();
+        let v = wait(&|v| v.cfg.songs.len() == 20 && !v.linking);
+        assert!(v.full.is_none() && v.cfg.songs[0].title == "Neu");
+        // Nummer 21: Frage statt Löschen
+        tx.send(Msg::Link("https://a.b/neu".into())).unwrap();
+        let v = wait(&|v| v.full.is_some());
+        assert_eq!((v.full.as_deref(), v.cfg.songs.len(), v.linking), (Some("https://a.b/neu"), 20, false));
+        // Nichts oder Unbekanntes gewählt: die Frage bleibt. Abbrechen: alles bleibt
+        tx.send(Msg::MakeRoom(vec![])).unwrap();
+        tx.send(Msg::MakeRoom(vec![999])).unwrap();
+        assert_eq!(wait(&|v| v.full.is_some()).cfg.songs.len(), 20);
+        tx.send(Msg::LinkCancel).unwrap();
+        assert_eq!(wait(&|v| v.full.is_none()).cfg.songs.len(), 20);
+        // Download scheitert: gewählte Titel sind noch da
+        tx.send(Msg::Link("https://a.b/kaputt".into())).unwrap();
+        tx.send(Msg::MakeRoom(vec![3, 7])).unwrap();
+        let v = wait(&|v| v.link.contains("alle noch da") && v.full.is_none() && !v.linking && v.link.contains("verfügbar"));
+        assert!(v.cfg.songs.len() == 20 && paths.song(3).exists() && paths.song(7).exists());
+        // Mehrere gewählt: genau die verschwinden, der neue steht oben
+        tx.send(Msg::Link("https://a.b/neu".into())).unwrap();
+        tx.send(Msg::MakeRoom(vec![3, 7, 19])).unwrap();
+        let v = wait(&|v| v.cfg.songs.len() == 18 && !v.linking);
+        assert_eq!((v.cfg.songs[0].title.as_str(), v.cfg.songs[0].source.as_str()), ("Neu", "https://a.b/neu"));
+        for i in 1..=19 { assert_eq!(ids(&v).contains(&i), ![3, 7, 19].contains(&i)); assert_eq!(paths.song(i).exists(), ids(&v).contains(&i)); }
+        tx.send(Msg::Quit).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(Config::load(&paths).songs.len(), 18);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Rennen (Umschalt) und Ducken (Strg) stören F-Tasten nicht, Schreibtasten bleiben genau, eigene Kombinationen gehen vor.
+    #[test]
+    fn tasten_mit_umschalt() {
+        let root = std::env::temp_dir().join(format!("sbtasten{}", std::process::id()));
+        for d in ["sounds", "songs", "tools", "tmp"] { std::fs::create_dir_all(root.join(d)).unwrap() }
+        let (f5, k) = (Key { vk: 0x74, ..Default::default() }, Key { vk: 0x4B, ..Default::default() });
+        let mut c = Config::default();
+        c.key_mute = Some(f5);
+        c.presets[1].key = Some(k);
+        c.presets[2].key = Some(Key { ctrl: true, ..f5 });
+        c.save(&Paths { root: root.clone() }).unwrap();
+        let (vt, vr) = mpsc::channel();
+        let (tx, _l) = start(Paths { root: root.clone() }, false, move |v| { let _ = vt.send(v); });
+        let state = || { std::thread::sleep(Duration::from_millis(150)); vr.try_iter().last().map(|v: View| (v.muted, v.cfg.preset)) };
+        state();
+        tx.send(Msg::Key(Key { shift: true, ..f5 })).unwrap();
+        assert!(state().unwrap().0, "Umschalt + F5 schaltet stumm");
+        tx.send(Msg::Key(Key { ctrl: true, ..f5 })).unwrap();
+        assert_eq!(state(), Some((true, 2)), "eigene Kombination geht vor");
+        tx.send(Msg::Key(Key { shift: true, ..k })).unwrap();
+        tx.send(Msg::Key(Key { alt: true, ..f5 })).unwrap();
+        assert!(state().is_none_or(|s| s == (true, 2)), "Schreibtasten und Alt bleiben genau");
+        tx.send(Msg::Quit).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -1,6 +1,6 @@
 ; Inno Setup. Installiert nur für den angemeldeten Nutzer, ohne Administratorrechte.
 #ifndef Version
-#define Version "0.1.12"
+#define Version "0.1.13"
 #endif
 [Setup]
 AppId={{6C1C6A3E-6C0B-4B0E-9B55-0B6B4B6E5F11}
@@ -20,6 +20,8 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
+; Nur lesen, kein Zustimmen. Bei stillen Updates erscheint die Seite nicht.
+InfoBeforeFile=hinweise.txt
 [Languages]
 Name: "de"; MessagesFile: "compiler:Languages\German.isl"
 [Tasks]
@@ -27,6 +29,7 @@ Name: "desktop"; Description: "Symbol auf dem Desktop anlegen"; Flags: unchecked
 [Files]
 Source: "..\target\release\Decoy.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\Decoy.streamDeckPlugin"; DestDir: "{app}"; Flags: ignoreversion
+Source: "Lizenzen.txt"; DestDir: "{app}"; Flags: ignoreversion
 ; Bis 0.1.4 hieß das Programm Soundboard: alte Datei und Verknüpfungen entfernen. Einstellungen und Sounds
 ; liegen woanders und bleiben.
 [InstallDelete]

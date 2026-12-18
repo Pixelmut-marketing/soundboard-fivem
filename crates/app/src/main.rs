@@ -9,7 +9,7 @@ mod update;
 
 use crate::core::{Level, Live, Msg, Param, Target, Toggle, View};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
-use std::{cell::RefCell, path::PathBuf, process::Command, rc::Rc, sync::{Arc, Mutex, atomic::Ordering::Relaxed, mpsc::Sender}, time::Duration};
+use std::{cell::RefCell, collections::HashSet, path::PathBuf, process::Command, rc::Rc, sync::{Arc, Mutex, atomic::Ordering::Relaxed, mpsc::Sender}, time::Duration};
 slint::include_modules!();
 
 const FONT: &str = if cfg!(windows) { "Bahnschrift" } else { "DIN Alternate" };
@@ -21,8 +21,10 @@ fn sync_state(r: &audio::Running, c: &config::Config, route_ms: f32) -> String {
     if c.sync.is_some() { format!("automatisch, {ms:.0} ms, nachgemessen") } else { format!("automatisch, {ms:.0} ms") }
 }
 
-struct Ui { win: AppWindow, sounds: Rc<VecModel<SoundItem>>, _timer: Timer }
+struct Ui { win: AppWindow, sounds: Rc<VecModel<SoundItem>>, picks: Rc<VecModel<SongPick>>, _timer: Timer }
 struct App { tx: Sender<Msg>, live: Arc<Live>, view: Option<View>, ui: Option<Ui>, page: String, sel: u32,
+    /// Titel, die für einen neuen weichen sollen (Auswahl, wenn die Liste voll ist)
+    picked: HashSet<u32>,
     /// Neuere Version auf GitHub, und ob sie gerade geladen wird
     update: Option<update::Release>, updating: bool, tmp: PathBuf }
 thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
@@ -36,7 +38,7 @@ fn clock(sec: f32) -> String { format!("{}:{:02}", sec as u32 / 60, sec as u32 %
 fn meter(v: f32) -> f32 { if v < 0.004 { 0.0 } else { ((20.0 * v.log10() + 48.0) / 48.0).clamp(0.0, 1.0) } }
 fn open_url(u: &str) {
     #[cfg(windows)]
-    let _ = Command::new("rundll32").args(["url.dll,FileProtocolHandler", u]).spawn();
+    let _ = Command::new(links::system32("rundll32.exe")).args(["url.dll,FileProtocolHandler", u]).spawn();
     #[cfg(not(windows))]
     let _ = Command::new("open").arg(u).spawn();
 }
@@ -54,10 +56,9 @@ fn open_file(p: &std::path::Path) {
     let _ = Command::new("open").arg(p).spawn();
 }
 /// Stream-Deck-Plugin, liegt neben dem Programm; ein Doppelklick darauf installiert es in die Stream-Deck-App
-fn deck_file() -> Option<PathBuf> {
-    let p = std::env::current_exe().ok()?.parent()?.join("Decoy.streamDeckPlugin");
-    p.is_file().then_some(p)
-}
+fn deck_file() -> Option<PathBuf> { beside("Decoy.streamDeckPlugin") }
+/// Mitgelieferte Datei neben dem Programm
+fn beside(name: &str) -> Option<PathBuf> { Some(std::env::current_exe().ok()?.parent()?.join(name)).filter(|p| p.is_file()) }
 fn deck_installed() -> bool { deck_version().is_some() }
 /// Version des installierten Plugins ("" wenn unlesbar), None wenn keins installiert ist
 fn deck_version() -> Option<String> {
@@ -128,6 +129,16 @@ fn apply(a: &mut App) {
     if let Some(k) = c.presets.iter().enumerate().find(|(_, p)| p.builtin == Some(0)) { w.set_clean(item(k)) }
     let playing = v.music.map(|m| m.0);
     w.set_songs(ModelRc::new(VecModel::from(c.songs.iter().map(|x| SongItem { id: x.id as i32, title: s(&x.title), time: s(clock(x.seconds)), playing: playing == Some(x.id) }).collect::<Vec<_>>())));
+    // Liste voll: Auswahl, welche Titel weichen. Bleibt beim Neuaufbau stehen, damit die Liste nicht springt.
+    if v.full.is_none() { a.picked.clear() } else { a.picked.retain(|i| c.songs.iter().any(|x| x.id == *i)) }
+    let picks: Vec<SongPick> = if v.full.is_none() { vec![] } else {
+        c.songs.iter().map(|x| SongPick { id: x.id as i32, title: s(&x.title), time: s(clock(x.seconds)), playing: playing == Some(x.id), on: a.picked.contains(&x.id) }).collect()
+    };
+    if ui.picks.row_count() == picks.len() { for (i, p) in picks.into_iter().enumerate() { if ui.picks.row_data(i).as_ref() != Some(&p) { ui.picks.set_row_data(i, p) } } } else { ui.picks.set_vec(picks) }
+    w.set_pick_count(a.picked.len() as i32);
+    w.set_pick_need((c.songs.len() + 1).saturating_sub(core::MAX_SONGS).max(1) as i32);
+    w.set_pick_link(s(v.full.as_deref().unwrap_or("")));
+    w.set_picking(v.full.is_some());
     if let Some(x) = c.sounds.iter().find(|x| x.id == a.sel) { w.set_edit(Edit { id: x.id as i32, name: s(&x.name), page: s(&x.page), key: key(&x.key), db: x.db }) }
     let p = &c.presets[c.preset];
     w.set_voice(Voice { index: c.preset as i32, kind: p.builtin.map(|b| if b == 7 || b == 8 { 1 } else { b as i32 }).unwrap_or(-1), name: s(&p.name), note: s(note(p.builtin)), key: key(&p.key), builtin: p.builtin.is_some(),
@@ -206,8 +217,11 @@ fn create() -> Result<(), slint::PlatformError> {
     w.set_version(env!("CARGO_PKG_VERSION").into());
     w.global::<T>().set_font(s(FONT));
     w.set_hotkeys(hotkeys::AVAILABLE);
+    w.set_song_max(core::MAX_SONGS as i32);
     let sounds = Rc::new(VecModel::default());
     w.set_sounds(ModelRc::from(sounds.clone()));
+    let picks = Rc::new(VecModel::default());
+    w.set_picks(ModelRc::from(picks.clone()));
     w.on_play(|i| send(Msg::Play(i as u32)));
     w.on_stop_sound(|i| send(Msg::StopSound(i as u32)));
     w.on_preview(|i| send(Msg::Preview(i as u32)));
@@ -234,11 +248,13 @@ fn create() -> Result<(), slint::PlatformError> {
     w.on_stop_all(|| send(Msg::StopAll));
     w.on_mute(|| send(Msg::Mute));
     w.on_link(|u| send(Msg::Link(u.to_string())));
+    w.on_pick_song(|i| { with(|a| { let i = i as u32; if !a.picked.remove(&i) { a.picked.insert(i); } apply(a) }); });
+    w.on_pick_done(|ok| { let m = if ok { with(|a| Msg::MakeRoom(a.picked.iter().copied().collect())) } else { Some(Msg::LinkCancel) }; if let Some(m) = m { send(m) } });
     w.on_play_song(|i| send(Msg::PlaySong(i as u32)));
     w.on_remove_song(|i| send(Msg::RemoveSong(i as u32)));
     w.on_music(|n| send(if n == "stop" { Msg::MusicStop } else { Msg::MusicToggle }));
     w.on_seek(|t| send(Msg::Seek(t)));
-    w.on_capture_key(|n| { with(|a| { let t = target(a, &n); let _ = a.tx.send(Msg::Capture(t)); }); });
+    w.on_capture_key(|n| { with(|a| { let t = if n.is_empty() { None } else { target(a, &n) }; let _ = a.tx.send(Msg::Capture(t)); }); });
     w.on_clear_key(|n| { with(|a| if let Some(t) = target(a, &n) { let _ = a.tx.send(Msg::ClearKey(t)); }); });
     w.on_update(start_update);
     w.on_device(|k, id| send(Msg::Device(k.chars().next().unwrap_or('m'), id.to_string())));
@@ -255,6 +271,10 @@ fn create() -> Result<(), slint::PlatformError> {
             Some(p) => open_file(&p),
             None => send(Msg::Status("Die Plugin-Datei fehlt. Bitte Decoy neu installieren.".into())),
         },
+        "licenses" => match beside("Lizenzen.txt") {
+            Some(p) => open_file(&p),
+            None => send(Msg::Status("Die Lizenzdatei fehlt. Bitte Decoy neu installieren.".into())),
+        },
         "save-rec" => if let Some(p) = rfd::FileDialog::new().set_file_name("testaufnahme.wav").add_filter("WAV", &["wav"]).save_file() { send(Msg::SaveRecording(p)) },
         _ => {}
     });
@@ -270,18 +290,30 @@ fn create() -> Result<(), slint::PlatformError> {
     w.show()?;
     with(|a| {
         if a.view.as_ref().is_some_and(|v| !v.cfg.setup_done) { w.set_view(3) }
-        a.ui = Some(Ui { win: w, sounds, _timer: timer });
+        a.ui = Some(Ui { win: w, sounds, picks, _timer: timer });
         apply(a)
     });
     Ok(())
 }
 /// Oberfläche komplett entladen, der Audiokern läuft weiter.
-fn close() { let ui = with(|a| a.ui.take()).flatten(); if let Some(u) = ui { let _ = u.win.hide(); } }
+fn close() {
+    // Wartet noch jemand auf eine Taste, gilt das mit dem Fenster als abgebrochen
+    send(Msg::Capture(None));
+    let ui = with(|a| a.ui.take()).flatten(); if let Some(u) = ui { let _ = u.win.hide(); }
+}
 fn open() {
     let there = with(|a| a.ui.as_ref().map(|u| u.win.as_weak())).flatten();
     match there.and_then(|w| w.upgrade()) { Some(w) => { w.window().set_minimized(false); let _ = w.show(); } None => { let _ = create(); } }
 }
-fn quit() { send(Msg::Quit); close(); std::thread::sleep(Duration::from_millis(150)); let _ = slint::quit_event_loop(); }
+/// Fenster zeigen, aus jedem Thread (zweiter Start von Decoy)
+pub(crate) fn show() { let _ = slint::invoke_from_event_loop(|| Timer::single_shot(Duration::ZERO, open)); }
+fn quit() {
+    close();
+    send(Msg::Quit);
+    // Erst gehen, wenn Einstellungen und gelerntes Echo sicher gespeichert sind (dauert sonst nur Millisekunden)
+    for _ in 0..200 { if core::DONE.load(std::sync::atomic::Ordering::Acquire) { break } std::thread::sleep(Duration::from_millis(10)) }
+    let _ = slint::quit_event_loop();
+}
 
 /// Beim Start (nach 20 s) und danach alle 6 Stunden auf GitHub nach einer neueren Version sehen
 fn watch_updates(tmp: PathBuf) {
@@ -327,7 +359,23 @@ fn already_running() -> bool {
 fn already_running() -> bool { false }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if already_running() { return Ok(()) }
+    if already_running() {
+        #[cfg(windows)]
+        unsafe { use windows_sys::Win32::UI::WindowsAndMessaging::*; AllowSetForegroundWindow(ASFW_ANY); }
+        let _ = remote::show_running();
+        // Liegt das Fenster hinter anderen, nach vorn holen. Das darf nur, wer gerade angeklickt wurde, also dieser Start.
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::UI::WindowsAndMessaging::*;
+            let (class, title): (Vec<u16>, Vec<u16>) = ("Window Class\0".encode_utf16().collect(), "Decoy\0".encode_utf16().collect());
+            for _ in 0..15 {
+                std::thread::sleep(Duration::from_millis(100));
+                let h = FindWindowW(class.as_ptr(), title.as_ptr());
+                if !h.is_null() && IsWindowVisible(h) != 0 { SetForegroundWindow(h); break }
+            }
+        }
+        return Ok(())
+    }
     let paths = config::Paths::new()?;
     let tmp = paths.tmp();
     let latest: Arc<Mutex<Option<View>>> = Arc::default();
@@ -341,7 +389,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(v) = v { with(|a| { let first = a.view.is_none(); if first && !v.cfg.setup_done { if let Some(u) = &a.ui { u.win.set_view(3) } } a.view = Some(v); apply(a) }); }
         });
     });
-    APP.with(|a| *a.borrow_mut() = Some(App { tx, live, view: None, ui: None, page: ALL.into(), sel: 0, update: None, updating: false, tmp: tmp.clone() }));
+    APP.with(|a| *a.borrow_mut() = Some(App { tx, live, view: None, ui: None, page: ALL.into(), sel: 0, picked: HashSet::new(), update: None, updating: false, tmp: tmp.clone() }));
     watch_updates(tmp);
     let imports: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).filter(|p| p.is_file()).collect();
     if !imports.is_empty() { send(Msg::Import(imports)) }
@@ -377,7 +425,8 @@ fn shots() {
     // Name, Breite, Höhe, Einrichten offen, Sound bearbeiten, Stimme anpassen, hell
     let views: &[(&str, u32, u32, i32, bool, bool, bool)] = &[("haupt", 1240, 780, 0, false, false, false), ("musik-laeuft", 1240, 780, 0, false, false, false),
         ("sound-bearbeiten", 1240, 780, 0, true, false, false), ("feinabstimmung", 1240, 780, 0, false, true, false), ("einrichten", 1240, 780, 3, false, false, false), ("einrichten-unten", 1240, 780, 3, false, false, false),
-        ("klein", 1000, 620, 0, false, false, false), ("gross", 1920, 1080, 0, false, false, false), ("hell", 1240, 780, 0, false, false, true)];
+        ("klein", 1000, 620, 0, false, false, false), ("gross", 1920, 1080, 0, false, false, false), ("hell", 1240, 780, 0, false, false, true),
+        ("voll", 1240, 780, 0, false, false, false), ("voll-klein", 1000, 620, 0, false, false, false), ("voll-hell", 1240, 780, 0, false, false, true)];
     t.start(TimerMode::Repeated, Duration::from_millis(500), move || {
         let i = step.get();
         step.set(i + 1);
@@ -396,6 +445,11 @@ fn shots() {
                 w.set_song_pos(s("1:23")); w.set_song_len(s("5:55")); w.set_song_progress(if on { 0.23 } else { 0.0 });
                 // dazu ein laufender Sound mit Stopp-Knopf
                 with(|a| { let mut p = a.live.playing.lock().unwrap(); p.clear(); if on { p.push(core::Playing::demo(2, 100, 40)) } });
+                // Titelliste voll: Auswahl mit zwei Häkchen
+                let full = v.0.starts_with("voll");
+                let rows = w.get_songs();
+                w.set_picks(ModelRc::from(Rc::new(VecModel::from((0..if full { core::MAX_SONGS } else { 0 }).filter_map(|i| rows.row_data(i % rows.row_count().max(1)).map(|r| SongPick { id: i as i32, title: r.title, time: r.time, playing: i == 1, on: i == 1 || i == 4 })).collect::<Vec<_>>()))));
+                w.set_pick_count(2); w.set_pick_link(s("https://www.youtube.com/watch?v=dQw4w9WgXcQ")); w.set_picking(full);
                 // Update-Hinweis im Kopf, auch im kleinsten Fenster
                 w.set_update_version(s(if on || v.0 == "klein" { "0.1.7" } else { "" }));
             }

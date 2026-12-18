@@ -231,3 +231,35 @@ export component KeyBtn inherits Rectangle {
     }
     if root.key != "" && !root.waiting: Btn { x: parent.width - 72px; width: 72px; text: "löschen"; clicked => { root.clear(); } }
 }
+
+// Zeigt, dass eine Liste weitergeht: Der Griff wandert beim Scrollen mit und lässt sich auch ziehen.
+// Nur einsetzen, wenn wirklich mehr da ist, als ins Fenster passt.
+export component Rail inherits Rectangle {
+    in property <length> view;
+    in property <length> content;
+    in-out property <length> pos;
+    property <length> hidden: max(1px, root.content - root.view);
+    property <length> grip: max(18px, root.height * min(1, root.view / root.content));
+    property <length> way: max(1px, root.height - root.grip);
+    property <length> grab;
+    width: 10px;
+    Rectangle { x: parent.width - 4px; width: 4px; height: 100%; border-radius: 2px; background: T.line; }
+    g := Rectangle {
+        x: parent.width - 4px; width: 4px; height: root.grip; border-radius: 2px;
+        y: root.way * max(0, min(1, -root.pos / root.hidden));
+        background: ta.pressed || ta.has-hover ? T.accent : T.dim;
+        animate y { duration: ta.pressed ? 0ms : 120ms; easing: ease-out; }
+        animate background { duration: 120ms; }
+    }
+    function drag(y: length) { root.pos = -root.hidden * max(0, min(1, y / root.way)); }
+    ta := TouchArea {
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                // neben dem Griff: er springt mittig unter den Zeiger
+                root.grab = self.mouse-y >= g.y && self.mouse-y <= g.y + root.grip ? self.mouse-y - g.y : root.grip / 2;
+                root.drag(self.mouse-y - root.grab);
+            }
+        }
+        moved => { root.drag(self.mouse-y - root.grab); }
+    }
+}

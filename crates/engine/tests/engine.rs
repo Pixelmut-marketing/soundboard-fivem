@@ -323,6 +323,28 @@ fn import_und_wiedergabe() {
     assert!(!tmp("x.tmp").exists() && !tmp("x.sbc").exists());
 }
 
+/// Manipulierte Dateien: erfundene Abtastraten dürfen weder Arbeitsspeicher noch Festplatte füllen.
+#[test]
+fn import_wehrt_manipulierte_dateien_ab() {
+    let t = std::time::Instant::now();
+    for rate in [1u32, 8, 1_000_000, 1_607_356_800, u32::MAX / 2] {
+        let (src, dst) = (tmp(&format!("boese{rate}.wav")), tmp(&format!("boese{rate}.sbc")));
+        write_wav(&src, 48_000, 1, &vec![0.1; 48_000]);
+        let mut b = std::fs::read(&src).unwrap();
+        b[24..28].copy_from_slice(&rate.to_le_bytes());
+        std::fs::write(&src, b).unwrap();
+        assert!(decode::import(&src, &dst).is_err(), "{rate} Hz angenommen");
+        assert!(!dst.exists() && !dst.with_extension("tmp").exists());
+    }
+    assert!(t.elapsed().as_secs() < 5);
+    // übliche Raten gehen weiterhin
+    for rate in [8_000u32, 11_025, 22_050, 96_000, 192_000] {
+        let (src, dst) = (tmp(&format!("gut{rate}.wav")), tmp(&format!("gut{rate}.sbc")));
+        write_wav(&src, rate, 1, &vec![0.1; rate as usize]);
+        assert!((decode::import(&src, &dst).unwrap().seconds() - 1.0).abs() < 0.02, "{rate} Hz");
+    }
+}
+
 #[test]
 fn takt_ausgleich_misst_richtig() {
     for (delay, noise) in [(1234usize, 0.0f32), (4800, 0.002), (9000, 0.01)] {
