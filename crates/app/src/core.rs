@@ -66,7 +66,9 @@ pub struct Core {
     /// Nur der Stand fürs Stream Deck hat sich geändert (welche Sounds laufen): die Oberfläche bleibt, wie sie ist
     board_dirty: bool, unsaved: Option<Instant>, retry: Instant,
     /// Letzte Suche nach fehlenden Geräten, und wie oft bei gleicher Geräteliste schon neu gestartet wurde
-    looked: Instant, tries: u32, idle: u32, calib_since: Instant, resend: bool,
+    looked: Instant, tries: u32, idle: u32,
+    /// Nach dem Autostart zwei Minuten lang: auch auf ein spätes Standardgerät achten
+    settle: Option<Instant>, calib_since: Instant, resend: bool,
     /// Gerätepaar, zu dem die Echo-Entfernung gerade gelernt hat
     echo_key: Option<String>,
     /// Zuletzt angezeigter Weg Kopfhörer → Mikrofon (µs)
@@ -89,7 +91,7 @@ pub fn start(paths: Paths, with_audio: bool, on_view: impl Fn(View) + Send + 'st
     std::thread::Builder::new().name("core".into()).spawn(move || {
         let mut c = Core { paths, with_audio, cfg, h, mixer: Arc::new(Mutex::new(m)), io: None, streamer: Streamer::start(), heads: HashMap::new(), live: l2, voice: 1, muted: false, capture: None, capture_since: Instant::now(), full: None,
             devices: Default::default(), message: String::new(), link: String::new(), linking: 0, jobs: 0, installing: false, calibrating: false, recording: false, last_rec: None, tx: t2, on_view: Box::new(on_view),
-            dirty: true, board_dirty: false, unsaved: None, retry: Instant::now(), looked: Instant::now(), tries: 0, idle: 0, calib_since: Instant::now(), resend: false, echo_key: None, shown_route: 0, board };
+            dirty: true, board_dirty: false, unsaved: None, retry: Instant::now(), looked: Instant::now(), tries: 0, idle: 0, settle: crate::autostart().then(Instant::now), calib_since: Instant::now(), resend: false, echo_key: None, shown_route: 0, board };
         c.boot();
         c.run(rx);
         DONE.store(true, Release);
@@ -139,7 +141,8 @@ impl Core {
         let d = audio::devices();
         let cable = d.cable != self.devices.cable;
         if d != self.devices { self.devices = d; self.tries = 0; self.idle = 0; self.dirty = true }
-        let better = self.io.as_ref().is_none_or(|i| audio::better(&self.cfg.mic, &self.cfg.headphones, &i.running, &self.devices));
+        let better = self.io.as_ref().is_none_or(|i| audio::better(&self.cfg.mic, &self.cfg.headphones, &i.running, &self.devices)
+            || (self.settle.is_some() && audio::default_moved(&self.cfg.mic, &self.cfg.headphones, &i.running)));
         if cable || (better && self.tries < 3) { self.tries += 1; self.restart(); self.apply() }
     }
     /// Gelerntes Echo für das bisherige Gerätepaar aufheben und das für das jetzige laden.
@@ -198,7 +201,8 @@ impl Core {
             // Abgezogenes Headset wieder eingesteckt oder nach dem Ruhezustand spät da: von selbst zurückholen.
             // Läuft alles wie gewählt, wird nie nachgesehen. Bleibt es fünf Minuten weg, reicht alle 30 Sekunden.
             if self.with_audio && !self.calibrating && !self.recording && self.looked.elapsed() > Duration::from_secs(if self.idle < 60 { 5 } else { 30 })
-                && self.io.as_ref().is_some_and(|i| !i.broken.load(Acquire) && audio::lacking(&self.cfg.mic, &self.cfg.headphones, &i.running)) { self.look() }
+                && self.io.as_ref().is_some_and(|i| !i.broken.load(Acquire) && (self.settle.is_some() || audio::lacking(&self.cfg.mic, &self.cfg.headphones, &i.running))) { self.look() }
+            if self.settle.is_some_and(|t| t.elapsed() > Duration::from_secs(120)) { self.settle = None }
             if self.capture.is_some() && self.capture_since.elapsed() > CAPTURE { self.capture = None; self.dirty = true }
             if self.resend && self.running() && self.h.cmd.slots() > 200 {
                 self.resend = false;

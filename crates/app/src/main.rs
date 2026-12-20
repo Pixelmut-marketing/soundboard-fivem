@@ -354,8 +354,12 @@ fn already_running() -> bool {
 #[cfg(not(windows))]
 fn already_running() -> bool { false }
 
+/// Von Windows bei der Anmeldung gestartet (Eintrag aus dem Installer): unsichtbar im Infobereich beginnen
+pub(crate) fn autostart() -> bool { std::env::args_os().any(|a| a == "--autostart") }
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if already_running() {
+        if autostart() { return Ok(()) }
         #[cfg(windows)]
         unsafe { use windows_sys::Win32::UI::WindowsAndMessaging::*; AllowSetForegroundWindow(ASFW_ANY); }
         let _ = remote::show_running();
@@ -393,7 +397,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tray.set_pic(icon());
     tray.on_open(|| Timer::single_shot(Duration::ZERO, open));
     tray.on_quit(|| Timer::single_shot(Duration::ZERO, quit));
-    if std::env::var_os("SOUNDBOARD_HIDDEN").is_none() { create()?; }
+    if std::env::var_os("SOUNDBOARD_HIDDEN").is_none() && !autostart() { create()?; }
     if let Some(v) = latest.lock().unwrap().take() { with(|a| { a.view = Some(v); apply(a) }); }
     #[cfg(feature = "shot")]
     shots();

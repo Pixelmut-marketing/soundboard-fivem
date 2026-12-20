@@ -28,6 +28,10 @@ Decoy ist sparsam: im Hintergrund belegt es nur wenige Megabyte Arbeitsspeicher.
 
 Für Musik aus Links lädt Decoy auf Knopfdruck einmalig yt-dlp und QuickJS nach (rund 26 MB).
 
+### Autostart
+
+Decoy startet mit Windows und wartet unsichtbar neben der Uhr. Ein- und ausschalten kannst du das in den Windows-Einstellungen unter **Apps > Autostart** beim Eintrag „Decoy“.
+
 ### Ist die Datei echt?
 
 Nimm Decoy nur von dieser Seite oder direkt von der Person, die es dir empfohlen hat. Zu jeder Version gibt es eine Prüfsumme (`.sha256`). In der PowerShell zeigt dieser Befehl die Summe deiner Datei, beide müssen gleich sein:

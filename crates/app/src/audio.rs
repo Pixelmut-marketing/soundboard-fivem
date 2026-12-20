@@ -48,6 +48,12 @@ fn id_of(d: &Device) -> Option<String> { d.id().ok().map(|i| i.to_string()) }
 pub fn lacking(mic: &Option<String>, head: &Option<String>, r: &Running) -> bool {
     r.mic.is_none() || r.headphones.is_none() || r.cable.is_none() || (mic.is_some() && mic != &r.mic_id) || (head.is_some() && head != &r.head_id)
 }
+/// Ohne eigene Wahl gilt das Windows-Standardgerät. Ist das inzwischen ein anderes als das laufende?
+/// Nur kurz nach dem Autostart wichtig: da melden sich USB- und Funk-Headsets oft erst nach Decoy.
+pub fn default_moved(mic: &Option<String>, head: &Option<String>, r: &Running) -> bool {
+    let moved = |input, run: &Option<String>| find(&None, input).and_then(|d| id_of(&d)).is_some_and(|i| run.as_ref() != Some(&i));
+    (mic.is_none() && moved(true, &r.mic_id)) || (head.is_none() && moved(false, &r.head_id))
+}
 /// Würde ein Neustart der Geräte das beheben? Das gewählte Gerät ist wieder da, oder es gibt endlich eines.
 pub fn better(mic: &Option<String>, head: &Option<String>, r: &Running, d: &Devices) -> bool {
     let gain = |want: &Option<String>, name: &Option<String>, id: &Option<String>, list: &[Dev]| match want {

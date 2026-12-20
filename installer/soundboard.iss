@@ -1,6 +1,6 @@
 ; Inno Setup. Installiert nur für den angemeldeten Nutzer, ohne Administratorrechte.
 #ifndef Version
-#define Version "0.1.14"
+#define Version "0.1.15"
 #endif
 [Setup]
 AppId={{6C1C6A3E-6C0B-4B0E-9B55-0B6B4B6E5F11}
@@ -38,6 +38,10 @@ Type: files; Name: "{autodesktop}\Soundboard.lnk"
 [Icons]
 Name: "{autoprograms}\Decoy"; Filename: "{app}\Decoy.exe"
 Name: "{autodesktop}\Decoy"; Filename: "{app}\Decoy.exe"; Tasks: desktop
+; Autostart: so erscheint Decoy in den Windows-Einstellungen unter Apps, Autostart. Ein- und ausgeschaltet wird es
+; dort. Windows merkt sich das getrennt von diesem Eintrag, ein Update ändert die Wahl also nicht.
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Decoy"; ValueData: """{app}\Decoy.exe"" --autostart"; Flags: uninsdeletevalue
 [Run]
 Filename: "{app}\Decoy.exe"; Description: "Decoy starten"; Flags: nowait postinstall skipifsilent
 ; Update aus Decoy heraus: still installiert, danach startet Decoy wieder
@@ -64,6 +68,13 @@ end;
 function RestartAfterUpdate(): Boolean;
 begin
   Result := ExpandConstant('{param:neustart|0}') = '1';
+end;
+
+{ Beim Deinstallieren auch vergessen, ob der Autostart an oder aus war }
+procedure CurUninstallStepChanged(Step: TUninstallStep);
+begin
+  if Step = usPostUninstall then
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run', 'Decoy');
 end;
 
 function InitializeUninstall(): Boolean;

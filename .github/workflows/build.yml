@@ -49,18 +49,6 @@ jobs:
             "{0}: privat {1:N1} MB, Arbeitssatz {2:N1} MB, CPU {3:N0} ms in 20 s" -f $mode, ($p.PrivateMemorySize64/1MB), ($p.WorkingSet64/1MB), ($p.TotalProcessorTime.TotalMilliseconds - $c)
             Stop-Process $p; Start-Sleep 1
           }
-      - name: Zweiter Start holt das Fenster zurück
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          $env:SOUNDBOARD_NO_AUDIO = "1"; $env:SOUNDBOARD_DIR = "$env:RUNNER_TEMP\sb3"; $env:SOUNDBOARD_HIDDEN = "1"
-          $p = Start-Process target\release\Decoy.exe -PassThru
-          Start-Sleep 5; $p.Refresh(); "vorher: Fenster $($p.MainWindowHandle)"
-          $q = Start-Process target\release\Decoy.exe -PassThru
-          Start-Sleep 4; $p.Refresh(); "nachher: Fenster $($p.MainWindowHandle), zweiter Start beendet: $($q.HasExited)"
-          $ok = $p.MainWindowHandle -ne 0 -and $q.HasExited
-          Stop-Process $p; if (-not $q.HasExited) { Stop-Process $q }
-          if (-not $ok) { throw "Fenster kam nicht zurück" }
       - name: Stream-Deck-Plugin
         shell: pwsh
         run: |
@@ -78,6 +66,41 @@ jobs:
           & $iscc "/DVersion=$v" installer\soundboard.iss
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Get-ChildItem dist | ForEach-Object { "{0} {1:N1} MB {2}" -f $_.Name, ($_.Length/1MB), (Get-FileHash $_).Hash }
+      - name: Installieren, Autostart, zweiter Start, Deinstallieren
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr p, IntPtr a, string c, string t); [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);'
+          function Sichtbar { $h = [IntPtr]::Zero; do { $h = [W.U]::FindWindowEx([IntPtr]::Zero, $h, [NullString]::Value, "Decoy"); if ($h -ne [IntPtr]::Zero -and [W.U]::IsWindowVisible($h)) { return $true } } while ($h -ne [IntPtr]::Zero); $false }
+          function Pruefe($was, $ok) { "{0}: {1}" -f $was, $(if ($ok) { "ok" } else { "FEHLER" }); if (-not $ok) { throw $was } }
+          $run = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"; $appr = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+          $env:SOUNDBOARD_NO_AUDIO = "1"; $env:SOUNDBOARD_DIR = "$env:RUNNER_TEMP\sb3"
+          $setup = (Get-Item "dist\Decoy-Setup-$env:VERSION.exe").FullName
+          $still = "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"
+          Start-Process $setup -ArgumentList $still -Wait
+          $exe = "$env:LOCALAPPDATA\Programs\Decoy\Decoy.exe"
+          Pruefe "Programm installiert" (Test-Path $exe)
+          $cmd = (Get-ItemProperty $run).Decoy; "Eintrag: $cmd"
+          Pruefe "Autostart-Eintrag" ($cmd -eq "`"$exe`" --autostart")
+          Pruefe "Windows führt Decoy im Autostart" ([bool](Get-CimInstance Win32_StartupCommand | Where-Object Name -eq "Decoy"))
+          # genau den eingetragenen Befehl starten, wie Windows es bei der Anmeldung tut
+          Start-Process $exe -ArgumentList "--autostart"; Start-Sleep 6
+          Pruefe "läuft" (@(Get-Process Decoy).Count -eq 1)
+          Pruefe "startet unsichtbar" (-not (Sichtbar))
+          Start-Process $exe -ArgumentList "--autostart"; Start-Sleep 4
+          Pruefe "zweiter Autostart bleibt unsichtbar" ((-not (Sichtbar)) -and @(Get-Process Decoy).Count -eq 1)
+          Start-Process $exe; Start-Sleep 4
+          Pruefe "normaler Start zeigt das Fenster" ((Sichtbar) -and @(Get-Process Decoy).Count -eq 1)
+          # In Windows ausgeschaltet (so speichert es der Schalter): bleibt nach einem Update aus
+          if (-not (Test-Path $appr)) { New-Item $appr -Force | Out-Null }
+          $aus = [byte[]](3,0,0,0,1,2,3,4,5,6,7,8); Set-ItemProperty $appr -Name Decoy -Value $aus -Type Binary
+          Start-Process $setup -ArgumentList ($still + "/neustart=1") -Wait:$false
+          Start-Sleep 25
+          Pruefe "Update startet Decoy wieder mit Fenster" ((Sichtbar) -and @(Get-Process Decoy).Count -eq 1)
+          Pruefe "Ausschalten übersteht das Update" ((((Get-ItemProperty $appr).Decoy) -join ",") -eq ($aus -join ","))
+          Start-Process "$env:LOCALAPPDATA\Programs\Decoy\unins000.exe" -ArgumentList $still -Wait; Start-Sleep 5
+          Pruefe "Deinstalliert" (-not (Test-Path $exe))
+          Pruefe "Autostart-Eintrag entfernt" (-not (Get-ItemProperty $run).Decoy -and -not (Get-ItemProperty $appr).Decoy)
       - name: Bildschirmfotos
         continue-on-error: true
         shell: pwsh
