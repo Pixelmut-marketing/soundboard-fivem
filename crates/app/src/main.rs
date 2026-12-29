@@ -21,7 +21,7 @@ fn sync_state(r: &audio::Running, c: &config::Config, route_ms: f32) -> String {
     if c.sync.is_some() { format!("automatisch, {ms:.0} ms, nachgemessen") } else { format!("automatisch, {ms:.0} ms") }
 }
 
-struct Ui { win: AppWindow, sounds: Rc<VecModel<SoundItem>>, picks: Rc<VecModel<SongPick>>, _timer: Timer }
+struct Ui { win: AppWindow, sounds: Rc<VecModel<SoundItem>>, picks: Rc<VecModel<SongPick>>, presets: Rc<VecModel<PresetItem>>, _timer: Timer }
 struct App { tx: Sender<Msg>, live: Arc<Live>, view: Option<View>, ui: Option<Ui>, page: String, sel: u32,
     /// Titel, die für einen neuen weichen sollen (Auswahl, wenn die Liste voll ist)
     picked: HashSet<u32>,
@@ -100,6 +100,11 @@ fn target_name(t: &Option<Target>) -> &'static str {
     match t { None => "", Some(Target::Sound(_)) => "sound", Some(Target::Preset(_)) => "preset", Some(Target::Stop) => "stop", Some(Target::Mute) => "mute", Some(Target::Music) => "music" }
 }
 
+/// Liste auffrischen, ohne sie neu aufzubauen: So bleiben Scrollstelle und ein laufendes Ziehen erhalten
+fn fill<R: Clone + PartialEq + 'static>(m: &VecModel<R>, new: Vec<R>) {
+    if m.row_count() != new.len() { m.set_vec(new); return }
+    for (i, r) in new.into_iter().enumerate() { if m.row_data(i).as_ref() != Some(&r) { m.set_row_data(i, r) } }
+}
 /// Überträgt den Stand des Kerns in die Oberfläche.
 fn apply(a: &mut App) {
     let (Some(v), Some(ui)) = (&a.view, &a.ui) else { return };
@@ -126,7 +131,7 @@ fn apply(a: &mut App) {
     w.set_sound_total(c.sounds.len() as i32);
     // Klar ist kein Effekt, sondern der Grundzustand: eigener Knopf „Effekt beenden“, die Kacheln sind nur Effekte
     let item = |(i, p): (usize, &config::Preset)| PresetItem { index: i as i32, name: s(&p.name), note: s(note(p.builtin)), key: key(&p.key), active: i == c.preset };
-    w.set_presets(ModelRc::new(VecModel::from(c.presets.iter().enumerate().filter(|(_, p)| p.builtin != Some(0)).map(item).collect::<Vec<_>>())));
+    fill(&ui.presets, c.presets.iter().enumerate().filter(|(_, p)| p.builtin != Some(0)).map(item).collect());
     if let Some(k) = c.presets.iter().enumerate().find(|(_, p)| p.builtin == Some(0)) { w.set_clean(item(k)) }
     let playing = v.music.map(|m| m.0);
     w.set_songs(ModelRc::new(VecModel::from(c.songs.iter().map(|x| SongItem { id: x.id as i32, title: s(&x.title), time: s(clock(x.seconds)), playing: playing == Some(x.id) }).collect::<Vec<_>>())));
@@ -135,7 +140,7 @@ fn apply(a: &mut App) {
     let picks: Vec<SongPick> = if v.full.is_none() { vec![] } else {
         c.songs.iter().map(|x| SongPick { id: x.id as i32, title: s(&x.title), time: s(clock(x.seconds)), playing: playing == Some(x.id), on: a.picked.contains(&x.id) }).collect()
     };
-    if ui.picks.row_count() == picks.len() { for (i, p) in picks.into_iter().enumerate() { if ui.picks.row_data(i).as_ref() != Some(&p) { ui.picks.set_row_data(i, p) } } } else { ui.picks.set_vec(picks) }
+    fill(&ui.picks, picks);
     w.set_pick_count(a.picked.len() as i32);
     w.set_pick_need((c.songs.len() + 1).saturating_sub(core::MAX_SONGS).max(1) as i32);
     w.set_pick_link(s(v.full.as_deref().unwrap_or("")));
@@ -223,6 +228,8 @@ fn create() -> Result<(), slint::PlatformError> {
     w.set_sounds(ModelRc::from(sounds.clone()));
     let picks = Rc::new(VecModel::default());
     w.set_picks(ModelRc::from(picks.clone()));
+    let presets = Rc::new(VecModel::default());
+    w.set_presets(ModelRc::from(presets.clone()));
     w.on_play(|i| send(Msg::Play(i as u32)));
     w.on_stop_sound(|i| send(Msg::StopSound(i as u32)));
     w.on_preview(|i| send(Msg::Preview(i as u32)));
@@ -236,6 +243,8 @@ fn create() -> Result<(), slint::PlatformError> {
         if let Some(f) = rfd::FileDialog::new().set_title("Sounds hinzufügen").add_filter("Audio", &["mp3", "wav", "ogg", "m4a", "aac", "flac", "mp4"]).pick_files() { send(Msg::Import(f)) }
     });
     w.on_select_page(|p| { with(|a| { a.page = p.to_string(); apply(a) }); });
+    // Gleich hier umsortieren und nicht erst, wenn der Kern antwortet: sonst spränge die Kachel kurz zurück
+    w.on_move_preset(|from, to| { with(|a| { let (f, t) = (from as usize, to as usize); if let Some(v) = &mut a.view { v.cfg.move_preset(f, t) } let _ = a.tx.send(Msg::MovePreset(f, t)); apply(a) }); });
     w.on_preset(|i| send(Msg::Preset(i as usize)));
     w.on_param(|n, v| {
         let p = match n.as_str() { "pitch" => Param::Pitch, "formant" => Param::Formant, "low" => Param::LowCut, "high" => Param::HighCut, "drive" => Param::Drive, "presence" => Param::Presence, "noise" => Param::Noise, "squelch" => Param::Squelch, "rotor" => Param::Rotor, "compress" => Param::Compress, "body" => Param::Body, "horn" => Param::Horn, "space" => Param::Space, "device" => Param::Device, _ => Param::Gain };
@@ -287,7 +296,7 @@ fn create() -> Result<(), slint::PlatformError> {
     w.show()?;
     with(|a| {
         if a.view.as_ref().is_some_and(|v| !v.cfg.setup_done) { w.set_view(3) }
-        a.ui = Some(Ui { win: w, sounds, picks, _timer: timer });
+        a.ui = Some(Ui { win: w, sounds, picks, presets, _timer: timer });
         apply(a)
     });
     Ok(())
@@ -427,6 +436,7 @@ fn shots() {
     let views: &[(&str, u32, u32, i32, bool, bool, bool)] = &[("haupt", 1240, 780, 0, false, false, false), ("musik-laeuft", 1240, 780, 0, false, false, false),
         ("sound-bearbeiten", 1240, 780, 0, true, false, false), ("feinabstimmung", 1240, 780, 0, false, true, false), ("einrichten", 1240, 780, 3, false, false, false), ("einrichten-unten", 1240, 780, 3, false, false, false),
         ("klein", 1000, 620, 0, false, false, false), ("gross", 1920, 1080, 0, false, false, false), ("hell", 1240, 780, 0, false, false, true),
+        ("ziehen", 1240, 780, 0, false, false, false), ("gezogen", 1240, 780, 0, false, false, false), ("ziehen-klein", 1000, 620, 0, false, false, true), ("einrichten-klein", 1000, 620, 3, false, false, false),
         ("voll", 1240, 780, 0, false, false, false), ("voll-klein", 1000, 620, 0, false, false, false), ("voll-hell", 1240, 780, 0, false, false, true)];
     t.start(TimerMode::Repeated, Duration::from_millis(500), move || {
         let i = step.get();
@@ -434,10 +444,10 @@ fn shots() {
         let (n, shoot) = (i / 3, i % 3);
         let Some(v) = views.get(n) else { let _ = slint::quit_event_loop(); return };
         let w = with(|a| a.ui.as_ref().map(|u| u.win.clone_strong())).flatten().expect("Fenster");
+        if v.0 == "gezogen" && shoot == 0 { return } // die gezogene Kachel hängt noch am Zeiger
         match shoot {
             0 => {
                 w.window().set_size(slint::LogicalSize::new(v.1 as f32, v.2 as f32));
-                w.set_setup_bottom(v.0 == "einrichten-unten");
                 w.set_view(v.3); w.set_editing(v.4); w.set_tuning(v.5); w.global::<T>().set_light(v.6);
                 if v.4 { w.invoke_select_sound(1); }
                 // Laufende Musik nur für das Foto vorgeben
@@ -453,6 +463,19 @@ fn shots() {
                 w.set_pick_count(2); w.set_pick_link(s("https://www.youtube.com/watch?v=dQw4w9WgXcQ")); w.set_picking(full);
                 // Update-Hinweis im Kopf, auch im kleinsten Fenster
                 w.set_update_version(s(if on || v.0 == "klein" { "0.1.7" } else { "" }));
+            }
+            // Echte Mausereignisse: Kachel ziehen, loslassen, im Einrichten-Fenster ganz nach unten scrollen
+            1 => {
+                use slint::platform::{PointerEventButton::Left, WindowEvent as E};
+                let at = slint::LogicalPosition::new;
+                let send = |e| { let _ = w.window().dispatch_event_with_result(e); };
+                let (a, b) = if v.2 < 700 { (at(80.0, 190.0), at(215.0, 262.0)) } else { (at(80.0, 210.0), at(215.0, 306.0)) };
+                if v.0.starts_with("ziehen") {
+                    send(E::PointerMoved { position: a }); send(E::PointerPressed { position: a, button: Left });
+                    for k in 1..=12 { let f = k as f32 / 12.0; send(E::PointerMoved { position: at(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f) }); }
+                }
+                if v.0 == "gezogen" { send(E::PointerReleased { position: b, button: Left }); send(E::PointerExited); }
+                if v.0 == "einrichten-unten" { for _ in 0..60 { send(E::PointerScrolled { position: at(620.0, 400.0), delta_x: 0.0, delta_y: -120.0 }); } }
             }
             2 => { let b = w.window().take_snapshot().expect("Foto"); std::fs::write(format!("{dir}/{}_{}x{}.rgba", v.0, b.width(), b.height()), b.as_bytes()).unwrap(); }
             _ => {}

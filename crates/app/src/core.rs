@@ -32,6 +32,8 @@ pub enum Msg {
     /// Stream Deck: Song von vorne, Effekt beenden
     MusicRestart, PresetOff,
     Level(Level, f32), Toggle(Toggle), Preset(usize), Param(Param, f32), ResetPreset(usize), NewPreset, RenamePreset(usize, String), DeletePreset(usize),
+    /// Stimme auf einen anderen Platz ziehen (von, nach)
+    MovePreset(usize, usize),
     Device(char, String), Refresh, Calibrate, CalibDone(Result<f32, CalibError>, f32), ClearSync,
     /// Aufnehmen, was die anderen hören (Sekunden), danach nur im eigenen Kopfhörer abspielen
     Record(f32), SaveRecording(PathBuf), SetupDone,
@@ -528,6 +530,7 @@ impl Core {
                 self.changed()
             }
             Msg::RenamePreset(i, n) => { if let Some(p) = self.cfg.presets.get_mut(i) { if !n.trim().is_empty() { p.name = n.trim().into() } } self.changed() }
+            Msg::MovePreset(from, to) => { self.cfg.move_preset(from, to); self.changed() }
             Msg::DeletePreset(i) => if self.cfg.presets.get(i).is_some_and(|p| p.builtin.is_none()) {
                 self.cfg.presets.remove(i);
                 if self.cfg.preset >= i { self.cfg.preset = self.cfg.preset.saturating_sub(1); let p = self.params(); self.send(Cmd::Preset(p)) }
@@ -630,8 +633,20 @@ mod tests {
         // Stream Deck: Kennung bleibt, alte Namen führen weiter zur selben Stimme
         let deck = voices(&v.cfg.presets);
         let find = |n: &str| deck.iter().find(|x| x["name"] == n).map(|x| (x["i"].as_u64().unwrap(), x["id"].as_str().unwrap().to_string()));
-        for n in ["Erpresser", "Krimi", "Krimi Telefon"] { assert_eq!(find(n), Some((1, "b1".into())), "{n}") }
-        assert_eq!((find("Krimi Metall"), find("Krimi Digital")), (Some((3, "b8".into())), None));
+        for n in ["Erpresser", "Krimi", "Krimi 1"] { assert_eq!(find(n), Some((1, "b1".into())), "{n}") }
+        assert_eq!((find("Krimi Metall"), find("Krimi Digital")), (Some((2, "b8".into())), None));
+        for n in ["Krimi Normal", "Krimi Normal weiblich"] { assert_eq!(find(n), Some((3, "b10".into())), "{n}") }
+        for n in ["Krimi Telefon", "Krimi Telefon weiblich"] { assert_eq!(find(n), Some((4, "b9".into())), "{n}") }
+        // Umsortieren: dieselbe Stimme bleibt gewählt, das Stream Deck findet sie über die Kennung am neuen Platz
+        let order = |v: &View| v.cfg.presets.iter().map(|p| p.key_id()).collect::<Vec<_>>();
+        tx.send(Msg::MovePreset(1, 5)).unwrap();
+        let v = wait(&|v| v.cfg.preset == 5);
+        assert_eq!(order(&v), ["b0", "b8", "b10", "b9", "b2", "b1", "b3", "b4", "b5", "b6"]);
+        assert_eq!(voices(&v.cfg.presets).iter().find(|x| x["id"] == "b1").unwrap()["i"], 5);
+        tx.send(Msg::MovePreset(2, 99)).unwrap();
+        tx.send(Msg::MovePreset(5, 1)).unwrap();
+        let v = wait(&|v| v.cfg.preset == 1);
+        assert_eq!(order(&v), ["b0", "b1", "b8", "b10", "b9", "b2", "b3", "b4", "b5", "b6"]);
         tx.send(Msg::Link("kein link".into())).unwrap();
         wait(&|v| v.link.contains("https://"));
         tx.send(Msg::Mute).unwrap();

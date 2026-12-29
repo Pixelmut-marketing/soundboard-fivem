@@ -45,17 +45,19 @@ impl Preset {
     }
     /// Feste Kennung fürs Stream Deck, unabhängig vom Namen
     pub fn key_id(&self) -> String { match self.builtin { Some(b) => format!("b{b}"), None => format!("c{}", self.uid) } }
-    /// Namen, unter denen eine mitgelieferte Stimme früher oder ab Werk hieß: Ältere Stream-Deck-Tasten merken sich nur den Namen
+    /// Namen, unter denen eine mitgelieferte Stimme früher oder ab Werk hieß: Ältere Stream-Deck-Tasten merken sich nur den Namen.
+    /// „Krimi Telefon“ und „Krimi Normal“ hießen kurz 1 und 8, heute heißen 9 und 10 so; diese Namen gehören darum nur noch denen.
     pub fn old_names(&self) -> Vec<String> {
-        let mut v: Vec<String> = match self.builtin { Some(1) => vec!["Krimi".into()], Some(8) => vec!["Krimi Metall".into()], _ => vec![] };
+        let mut v: Vec<String> = match self.builtin { Some(1) => vec!["Krimi".into()], Some(8) => vec!["Krimi Metall".into()],
+            Some(9) => vec!["Krimi Telefon weiblich".into()], Some(10) => vec!["Krimi Normal weiblich".into()], _ => vec![] };
         v.extend(self.builtin.and_then(Self::builtin).map(|p| p.name));
         v
     }
     /// Mitgelieferte Stimmen in der Reihenfolge der Anzeige. Die Nummer bleibt fest, auch wenn neue dazukommen
     /// oder welche wegfallen (7 war „Krimi Digital“ und wird nicht neu vergeben).
     pub fn builtins() -> Vec<Self> {
-        [(0, "Klar", VoiceParams::CLEAN), (1, "Krimi Telefon", VoiceParams::CRIME), (9, "Krimi Telefon weiblich", VoiceParams::CRIME_FEMALE),
-         (8, "Krimi Normal", VoiceParams::CRIME_METAL), (10, "Krimi Normal weiblich", VoiceParams::CRIME_METAL_FEMALE),
+        [(0, "Klar", VoiceParams::CLEAN), (1, "Krimi 1", VoiceParams::CRIME), (8, "Krimi 2", VoiceParams::CRIME_METAL),
+         (10, "Krimi Normal", VoiceParams::CRIME_METAL_FEMALE), (9, "Krimi Telefon", VoiceParams::CRIME_FEMALE),
          (2, "Heller", VoiceParams::BRIGHT), (3, "Dunkler", VoiceParams::DARK),
          (4, "Megafon", VoiceParams::MEGAPHONE), (5, "Funkgerät", VoiceParams::RADIO), (6, "Helikopter", VoiceParams::HELI)]
             .into_iter().map(|(i, n, p)| Self { builtin: Some(i), ..Self::from(n, p) }).collect()
@@ -92,7 +94,8 @@ pub struct Config {
 /// 5: Musik macht in den Mitten Platz, Brustton und Verdichtung umgerechnet
 /// 6: Krimi ganz neu gebaut (voll, verständlich), dazu Krimi Digital und Krimi Metall direkt dahinter
 /// 7: Krimi heißt Krimi Telefon, Krimi Metall heißt Krimi Normal, Krimi Digital entfällt; beide gibt es auch für weibliche Stimmen
-pub const VERSION: u32 = 7;
+/// 8: Krimi 1 und Krimi 2 (vorher Telefon und Normal), die weiblichen Fassungen heißen Krimi Telefon und Krimi Normal; neue Reihenfolge
+pub const VERSION: u32 = 8;
 impl Default for Config {
     fn default() -> Self {
         let s = Settings::default();
@@ -168,7 +171,35 @@ impl Config {
             }
             self.preset = sel.or_else(|| self.presets.iter().position(|x| x.builtin == Some(1))).unwrap_or(0);
         }
+        // Neue Namen und Reihenfolge. Selbst vergebene Namen, Klang, Tasten und die gewählte Stimme bleiben.
+        if self.version < 8 {
+            for x in self.presets.iter_mut() {
+                let new = match (x.builtin, x.name.as_str()) {
+                    (Some(1), "Krimi Telefon") => "Krimi 1", (Some(8), "Krimi Normal") => "Krimi 2",
+                    (Some(9), "Krimi Telefon weiblich") => "Krimi Telefon", (Some(10), "Krimi Normal weiblich") => "Krimi Normal",
+                    _ => continue,
+                };
+                x.name = new.into();
+            }
+            // Nur diese sechs tauschen untereinander die Plätze, alle anderen stehen, wo sie standen
+            const ORDER: [u8; 6] = [1, 8, 10, 9, 2, 3];
+            let rank = |x: &Preset| ORDER.iter().position(|o| Some(*o) == x.builtin);
+            let slots: Vec<usize> = (0..self.presets.len()).filter(|&i| rank(&self.presets[i]).is_some()).collect();
+            let mut from = slots.clone();
+            from.sort_by_key(|&i| rank(&self.presets[i]));
+            let moved: Vec<Preset> = from.iter().map(|&i| self.presets[i].clone()).collect();
+            for (&to, x) in slots.iter().zip(moved) { self.presets[to] = x }
+            if let Some(k) = from.iter().position(|&i| i == self.preset) { self.preset = slots[k] }
+        }
         self.version = VERSION;
+    }
+    /// Stimme an einen anderen Platz schieben, die dazwischen rücken auf. Gewählt bleibt dieselbe Stimme.
+    pub fn move_preset(&mut self, from: usize, to: usize) {
+        if from == to || from.max(to) >= self.presets.len() { return }
+        let p = self.presets.remove(from);
+        self.presets.insert(to, p);
+        let s = self.preset;
+        self.preset = if s == from { to } else if from < s && s <= to { s - 1 } else if to <= s && s < from { s + 1 } else { s };
     }
     pub fn new_id(&mut self) -> u32 { let i = self.next_id; self.next_id += 1; i }
     pub fn load(p: &Paths) -> Self {
@@ -275,16 +306,22 @@ mod tests {
             {"name":"Meine","pitch":2.0}],"songs":[{"id":7,"title":"Alt","seconds":3.0}],"next_id":8}"#).unwrap();
         let c = Config::load(&p);
         assert_eq!(c.version, VERSION);
-        let d = &c.presets[1];
+        let find = |c: &Config, n: &str| c.presets.iter().position(|x| x.name == n).unwrap();
+        let d = &c.presets[find(&c, "Dunkler")];
         assert_eq!((d.pitch, d.body, d.key.map(|k| k.vk)), (VoiceParams::DARK.pitch, VoiceParams::DARK.body, Some(112)));
-        assert_eq!(c.presets[2].pitch, 2.0, "eigene Stimmen bleiben");
+        assert_eq!(c.presets[find(&c, "Meine")].pitch, 2.0, "eigene Stimmen bleiben");
         assert!(c.songs.is_empty() && !p.song(7).exists());
         // Zweites Laden ändert nichts mehr
         c.save(&p).unwrap();
         let mut c2 = Config::load(&p);
         c2.presets[1].pitch = 1.0;
+        // Selbst sortierte Reihenfolge bleibt, die gewählte Stimme wandert mit
+        c2.preset = 3;
+        let mine = c2.presets[3].name.clone();
+        c2.move_preset(3, 2);
         c2.save(&p).unwrap();
-        assert_eq!(Config::load(&p).presets[1].pitch, 1.0);
+        let c3 = Config::load(&p);
+        assert_eq!((c3.presets[1].pitch, c3.preset, &c3.presets[2].name), (1.0, 2, &mine));
     }
     #[test]
     fn megafon_wieder_wie_frueher() {
@@ -316,8 +353,8 @@ mod tests {
         let c = Config::load(&p);
         assert_eq!((c.presets[1].params(), c.presets[1].key.map(|k| k.vk)), (VoiceParams::CRIME, Some(118)));
         // die weiteren Krimi-Arten stehen direkt dahinter, die eigene Stimme rückt nach
-        assert_eq!((c.presets[2].params(), c.presets[2].name.as_str()), (VoiceParams::CRIME_FEMALE, "Krimi Telefon weiblich"));
-        assert_eq!((c.presets[3].params(), c.presets[3].name.as_str()), (VoiceParams::CRIME_METAL, "Krimi Normal"));
+        assert_eq!((c.presets[2].params(), c.presets[2].name.as_str()), (VoiceParams::CRIME_METAL, "Krimi 2"));
+        assert_eq!((c.presets[4].params(), c.presets[4].name.as_str()), (VoiceParams::CRIME_FEMALE, "Krimi Telefon"));
         assert_eq!((c.presets[5].pitch, c.presets[5].device), (-3.0, 0.5));
         assert_eq!(c.preset, 5, "die eigene Stimme bleibt gewählt");
     }
@@ -333,16 +370,16 @@ mod tests {
             {{"name":"Krimi Digital","builtin":7,"device_kind":1,"mask":1.0,"key":{{"vk":119}}}},
             {{"name":"Krimi Metall","builtin":8,"pitch":-5.0,"device_kind":2,"mask":1.0,"key":{{"vk":120}}}},
             {{"name":"Heller","builtin":2,"pitch":4.0}},{{"name":"Digital 2","pitch":-5.0,"device":0.7,"device_kind":1,"mask":1.0}}]}}"#);
-        for (sel, want) in [(0, "Klar"), (1, "Krimi Telefon"), (2, "Krimi Telefon"), (3, "Krimi Normal"), (4, "Heller"), (5, "Digital 2")] {
+        for (sel, want) in [(0, "Klar"), (1, "Krimi 1"), (2, "Krimi 1"), (3, "Krimi 2"), (4, "Heller"), (5, "Digital 2")] {
             fs::write(p.config(), file(sel)).unwrap();
             let c = Config::load(&p);
             assert_eq!(c.presets.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(),
-                ["Klar", "Krimi Telefon", "Krimi Telefon weiblich", "Krimi Normal", "Krimi Normal weiblich", "Heller", "Digital 2"]);
+                ["Klar", "Krimi 1", "Krimi 2", "Krimi Normal", "Krimi Telefon", "Heller", "Digital 2"]);
             assert_eq!(c.presets[c.preset].name, want);
             assert_eq!((c.presets[1].pitch, c.presets[1].device, c.presets[1].key.map(|k| k.vk)), (-4.0, 0.3, Some(118)), "eigene Einstellung und Taste bleiben");
-            assert_eq!(c.presets[3].key.map(|k| k.vk), Some(120));
-            assert_eq!((c.presets[2].params(), c.presets[4].params()), (VoiceParams::CRIME_FEMALE, VoiceParams::CRIME_METAL_FEMALE));
-            assert!(!c.presets[1].params().female && !c.presets[3].params().female, "bisherige Effekte bleiben, wie sie sind");
+            assert_eq!(c.presets[2].key.map(|k| k.vk), Some(120));
+            assert_eq!((c.presets[4].params(), c.presets[3].params()), (VoiceParams::CRIME_FEMALE, VoiceParams::CRIME_METAL_FEMALE));
+            assert!(!c.presets[1].params().female && !c.presets[2].params().female, "bisherige Effekte bleiben, wie sie sind");
             assert_eq!(c.presets[6].params().device_kind, 1, "eigene Stimme mit Digitalklang klingt weiter so");
             assert_eq!((c.presets[6].uid, c.next_id), (5, 6), "eigene Stimme bekommt eine feste Nummer");
             // Umbenannt und gespeichert: bleibt so
@@ -352,6 +389,39 @@ mod tests {
             let c = Config::load(&p);
             assert_eq!((c.presets.len(), c.presets[1].name.as_str(), c.presets[6].uid), (7, "Mein Krimi", 5));
         }
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+    /// Stand von 0.1.17: Krimi 1 und 2, weibliche Fassungen als Krimi Normal und Telefon, neue Reihenfolge.
+    #[test]
+    fn krimi_1_und_2_mit_neuer_reihenfolge() {
+        let root = std::env::temp_dir().join(format!("sb-config-upgrade-8-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for d in ["sounds", "songs"] { fs::create_dir_all(root.join(d)).unwrap(); }
+        let p = Paths { root };
+        let old = [("Klar", Some(0)), ("Krimi Telefon", Some(1)), ("Krimi Telefon weiblich", Some(9)), ("Krimi Normal", Some(8)), ("Krimi Normal weiblich", Some(10)),
+            ("Heller", Some(2)), ("Dunkler", Some(3)), ("Megafon", Some(4)), ("Funkgerät", Some(5)), ("Helikopter", Some(6)), ("Krimi Normal weiblich 2", None)];
+        let new = ["Klar", "Krimi 1", "Krimi 2", "Krimi Normal", "Krimi Telefon", "Heller", "Dunkler", "Megafon", "Funkgerät", "Helikopter", "Krimi Normal weiblich 2"];
+        assert_eq!(Preset::builtins().iter().map(|x| x.name.clone()).collect::<Vec<_>>(), new[..10], "neu installiert steht alles genauso");
+        for sel in 0..old.len() {
+            let mut c = Config { version: 7, preset: sel, ..Config::default() };
+            c.presets = old.iter().enumerate().map(|(i, (n, b))| Preset { name: n.to_string(), builtin: *b, uid: if b.is_none() { 77 } else { 0 }, gain_db: 0.1 * i as f32,
+                key: Some(Key { vk: 100 + i as u16, ..Key::default() }), ..b.and_then(Preset::builtin).unwrap_or_default() }).collect();
+            let before = c.presets.clone();
+            c.save(&p).unwrap();
+            let c = Config::load(&p);
+            assert_eq!(c.presets.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), new);
+            // jede Stimme behält Klang, eigene Einstellung und Taste, gewählt bleibt dieselbe
+            for b in &before {
+                let n = c.presets.iter().find(|x| x.key_id() == b.key_id()).unwrap();
+                assert_eq!((n.params(), n.key), (b.params(), b.key), "{}", b.name);
+            }
+            assert_eq!(c.presets[c.preset].key_id(), before[sel].key_id());
+        }
+        // Selbst vergebene Namen bleiben
+        let mut c = Config { version: 7, ..Config::default() };
+        for x in c.presets.iter_mut().filter(|x| x.builtin == Some(9)) { x.name = "Chefin".into() }
+        c.save(&p).unwrap();
+        assert_eq!(Config::load(&p).presets.iter().find(|x| x.builtin == Some(9)).unwrap().name, "Chefin");
         fs::remove_dir_all(&p.root).unwrap();
     }
     #[test]

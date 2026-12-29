@@ -86,15 +86,43 @@ component Chip inherits Rectangle {
     in property <string> icon;
     callback pick;
     callback tune;
+    /// Lässt sich mit gedrückter Maustaste an einen anderen Platz ziehen. Erst nach 8 px, darunter bleibt es ein Klick.
+    in property <bool> movable;
+    /// schwebt gerade unter dem Zeiger
+    in property <bool> lifted;
+    property <bool> dragging;
+    callback drag-start(length, length);
+    callback drag-move(length, length);
+    callback drag-end(bool);
     border-radius: 8px;
-    border-width: root.p.active ? 1.5px : 1px;
-    border-color: root.p.active ? T.accent : t.has-hover ? T.faint : T.line;
+    border-width: root.p.active || root.lifted ? 1.5px : 1px;
+    border-color: root.p.active || root.lifted ? T.accent : t.has-hover ? T.faint : T.line;
     background: root.p.active ? T.accent.with-alpha(0.12) : t.pressed ? T.line : t.has-hover ? T.hover : T.raised;
     animate background, border-color { duration: 90ms; }
-    t := TouchArea { mouse-cursor: pointer; clicked => { root.pick(); } double-clicked => { root.tune(); } }
+    t := TouchArea {
+        mouse-cursor: root.dragging ? grabbing : pointer;
+        clicked => { if (!root.dragging) { root.pick(); } }
+        double-clicked => { if (!root.dragging) { root.tune(); } }
+        moved => {
+            if (root.movable && self.pressed) {
+                if (!root.dragging && abs(self.mouse-x - self.pressed-x) + abs(self.mouse-y - self.pressed-y) > 8px) {
+                    root.dragging = true;
+                    root.drag-start(self.pressed-x, self.pressed-y);
+                }
+                if (root.dragging) { root.drag-move(self.mouse-x, self.mouse-y); }
+            }
+        }
+        // „up“ kommt erst nach „clicked“, ein Ziehen zählt darum nie als Klick
+        pointer-event(e) => {
+            if (root.dragging && (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel)) {
+                root.dragging = false;
+                root.drag-end(e.kind == PointerEventKind.up);
+            }
+        }
+    }
     if root.p.active && !root.long: Rectangle { x: 11px; y: (parent.height - 6px) / 2; width: 6px; height: 6px; border-radius: 3px; background: T.accent; }
     if !root.p.active && root.icon != "": Ico { x: 12px; y: (parent.height - 12px) / 2; size: 12px; kind: root.icon; tint: t.has-hover ? T.text : T.dim; }
-    // Passt der Name nicht in eine Zeile, steht er kleiner in zwei: „Krimi Telefon / weiblich“ statt „Krimi T…“
+    // Passt der Name nicht in eine Zeile, steht er kleiner in zwei: „Mein tiefer / Erpresser“ statt „Mein tief…“
     // (dann ohne Punkt, Rahmen und Farbe zeigen die Wahl)
     one := Txt { visible: false; font-size: 14px; text: root.p.name; }
     property <length> left: root.p.active && !root.long ? 24px : root.icon != "" ? 32px : 12px;
@@ -240,7 +268,6 @@ export component AppWindow inherits Window {
     in property <string> update-version;
     /// Installierte Version, steht unten im Einrichten-Fenster
     in property <string> version;
-    in property <bool> setup-bottom;
     in property <bool> update-busy;
     // 3 = Einrichten ist offen
     in-out property <int> view: 0;
@@ -258,6 +285,7 @@ export component AppWindow inherits Window {
     callback import-sounds;
     callback select-page(string);
     callback preset(int);
+    callback move-preset(int, int);
     callback param(string, float);
     callback voice-action(string);
     callback rename-preset(string);
@@ -355,21 +383,67 @@ export component AppWindow inherits Window {
                     preferred-height: ceil(root.presets.length / 2) * 48px;
                     vertical-stretch: 0;
                     min-height: min(ceil(root.presets.length / 2) * 48px - 6px, 171px);
-                    clip: true;
+                    Rectangle { clip: true;
                     vg := Flickable {
+                        // Mit der Maus wird hier umsortiert; gescrollt wird mit dem Mausrad oder am Griff rechts
+                        mouse-drag-pan-enabled: false;
                         property <length> gap: vc.tight ? 4px : 6px;
                         // flacher, wenn die ersten fünf Reihen sonst nicht ganz passen
                         property <length> th: max(31px, min(42px, (self.height + self.gap) / min(5, ceil(root.presets.length / 2)) - self.gap));
                         property <length> tw: (self.width - self.gap) / 2;
-                        content-height: ceil(root.presets.length / 2) * (self.th + self.gap);
+                        property <length> full: ceil(root.presets.length / 2) * (self.th + self.gap);
+                        property <bool> more: self.full - self.gap > self.height + 1px;
+                        content-height: self.full;
+                        // Umsortieren: gezogene Kachel (-1: keine), ihr neuer Platz, Lage unter dem Zeiger und wo sie angefasst ist
+                        property <int> from: -1;
+                        property <int> to;
+                        property <PresetItem> held;
+                        property <length> hx; property <length> hy; property <length> gx; property <length> gy;
+                        property <int> count: root.presets.length;
+                        changed count => { self.from = -1; }
+                        pure function slot(i: int) -> int {
+                            return vg.from < 0 || i == vg.from ? i : i > vg.from && i <= vg.to ? i - 1 : i < vg.from && i >= vg.to ? i + 1 : i;
+                        }
+                        function place(x: length, y: length) {
+                            vg.hx = max(0px, min(vg.width - vg.tw, x));
+                            vg.hy = max(0px, min(vg.full - vg.gap - vg.th, y));
+                            vg.to = min(vg.count - 1, floor((vg.hy + vg.th / 2) / (vg.th + vg.gap)) * 2 + (vg.hx > vg.width / 4 ? 1 : 0));
+                        }
+                        // Am Rand weiterscrollen, wenn mehr Stimmen da sind als ins Fenster passen
+                        Timer { interval: 16ms; running: vg.from >= 0 && vg.more; triggered => {
+                            if (vg.hy + vg.content-y < 4px && vg.content-y < 0px) {
+                                vg.content-y = min(0px, vg.content-y + 5px); vg.place(vg.hx, vg.hy - 5px);
+                            } else if (vg.hy + vg.th + vg.content-y > vg.height - 4px && vg.content-y > vg.height - vg.full) {
+                                vg.content-y = max(vg.height - vg.full, vg.content-y - 5px); vg.place(vg.hx, vg.hy + 5px);
+                            } } }
+                        // Lücke, in die sie fällt
+                        if vg.from >= 0: Rectangle {
+                            x: mod(vg.to, 2) * (vg.tw + vg.gap); y: floor(vg.to / 2) * (vg.th + vg.gap); width: vg.tw; height: vg.th;
+                            border-radius: 8px; border-width: 1px; border-color: T.accent.with-alpha(0.45); background: T.accent.with-alpha(0.06);
+                        }
                         for p[i] in root.presets: Chip {
-                            x: mod(i, 2) * (vg.tw + vg.gap); y: floor(i / 2) * (vg.th + vg.gap);
+                            x: mod(vg.slot(i), 2) * (vg.tw + vg.gap); y: floor(vg.slot(i) / 2) * (vg.th + vg.gap);
+                            animate x, y { duration: vg.from >= 0 ? 140ms : 0ms; easing: ease-out; }
                             width: vg.tw; height: vg.th;
+                            opacity: i == vg.from ? 0 : 1;
+                            movable: root.presets.length > 1;
+                            drag-start(x, y) => { vg.held = p; vg.gx = x; vg.gy = y; vg.to = i; vg.from = i; }
+                            drag-move(x, y) => { vg.place(self.x + x - vg.gx, self.y + y - vg.gy); }
+                            drag-end(ok) => {
+                                if (ok && vg.from >= 0 && vg.to != vg.from) { root.move-preset(root.presets[vg.from].index, root.presets[vg.to].index); }
+                                vg.from = -1;
+                            }
                             p: p;
                             pick => { root.preset(p.index); }
                             tune => { root.preset(p.index); root.tuning = true; }
                         }
-                    }
+                        if vg.from >= 0: Rectangle {
+                            x: vg.hx; y: vg.hy; width: vg.tw; height: vg.th; border-radius: 8px; background: T.bg;
+                            drop-shadow-blur: 16px; drop-shadow-offset-y: 4px; drop-shadow-color: #00000070;
+                            Chip { width: 100%; height: 100%; p: vg.held; lifted: true; }
+                        }
+                    } }
+                    if vg.more: Rail { x: parent.width + 4px; y: 0; height: parent.height; view: vg.height; content: vg.full; pos <=> vg.content-y; }
                 }
                 Rectangle { height: vc.tight ? 4px : 6px; }
                 // Die zwei Regler, die bei dieser Stimme am meisten bewirken
@@ -706,25 +780,34 @@ export component AppWindow inherits Window {
     }
 
     // ── Einrichten ──
-    if root.view == 3: Modal {
+    if root.view == 3: sm := Modal {
         w: 820px; h: root.height - 48px;
         close => { root.setup-open(false); }
-        Flickable {
+        // Der Kopf mit „Fertig“ steht fest, nur die Schritte darunter scrollen
+        HorizontalLayout {
+            x: 0; y: 0; width: 100%; height: 86px;
+            padding-left: 28px; padding-right: 28px; spacing: 10px;
+            VerticalLayout { horizontal-stretch: 1; alignment: center; spacing: 2px;
+                Txt { text: "Einrichten"; font-size: 24px; }
+                Txt { text: "Einmal der Reihe nach durchgehen. Danach läuft alles von selbst."; color: T.dim; } }
+            VerticalLayout { alignment: center; Btn { primary: true; text: "Fertig"; clicked => { root.setup-open(false); } } }
+        }
+        Rectangle { x: 0; y: 86px; width: 100%; height: 1px; background: T.line; }
+        sa := Rectangle {
+            x: 0; y: 87px; width: 100%; height: sm.h - 88px;
+            clip: true;
+            property <bool> more: sv.preferred-height > self.height + 1px;
+            // Fenster größer gezogen oder Inhalt kürzer: nicht hinter dem Ende stehen bleiben
+            function settle() { sf.content-y = min(0px, max(sf.content-y, self.height - sv.preferred-height)); }
+            changed height => { self.settle(); }
+            property <length> content: sv.preferred-height;
+            changed content => { self.settle(); }
+        sf := Flickable {
             x: 0; y: 0; width: 100%; height: 100%;
             content-height: sv.preferred-height;
-            // nur für Bildschirmfotos: ganz nach unten scrollen
-            content-y: root.setup-bottom ? min(0px, self.height - self.content-height) : 0px;
             sv := VerticalLayout {
                 x: 0; y: 0; width: parent.width;
-                padding: 28px; padding-top: 14px;
-                HorizontalLayout {
-                    height: 64px; spacing: 10px;
-                    VerticalLayout { horizontal-stretch: 1; alignment: center; spacing: 2px;
-                        Txt { text: "Einrichten"; font-size: 24px; }
-                        Txt { text: "Einmal der Reihe nach durchgehen. Danach läuft alles von selbst."; color: T.dim; } }
-                    VerticalLayout { alignment: center; Btn { primary: true; text: "Fertig"; clicked => { root.setup-open(false); } } }
-                }
-                Rectangle { height: 18px; }
+                padding: 28px; padding-top: 22px;
                 Step {
                     n: 1; title: "Virtuelles Mikrofon"; state: root.setup.cable != "" ? "verbunden" : "fehlt noch"; ok: root.setup.cable != "";
                     info: "Decoy spielt in VB-CABLE, FiveM nimmt von dort auf. VB-CABLE ist Donationware von VB-Audio, www.vb-cable.com. Wenn es dir hilft, freut sich VB-Audio über eine Spende. Nach der Installation den PC neu starten.";
@@ -799,6 +882,11 @@ export component AppWindow inherits Window {
                     Txt { text: "Decoy " + root.version; color: T.dim; vertical-alignment: center; }
                 }
             }
+        }
+            // unten läuft der Inhalt weich aus, solange es weitergeht; rechts der Balken zeigt die Stelle
+            Rectangle { x: 0; y: parent.height - self.height; width: parent.width - 20px; height: 36px; background: @linear-gradient(0deg, T.bg, T.bg.transparentize(1));
+                opacity: sa.more && sf.content-y > sa.height - sa.content + 1px ? 1 : 0; animate opacity { duration: 160ms; } }
+            if sa.more: Rail { x: sa.width - self.width - 7px; y: 10px; height: sa.height - 20px; view: sa.height; content: sa.content; pos <=> sf.content-y; }
         }
     }
 }
