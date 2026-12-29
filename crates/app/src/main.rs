@@ -317,7 +317,7 @@ fn quit() {
     close();
     send(Msg::Quit);
     // Erst gehen, wenn Einstellungen und gelerntes Echo sicher gespeichert sind (dauert sonst nur Millisekunden)
-    for _ in 0..200 { if core::DONE.load(std::sync::atomic::Ordering::Acquire) { break } std::thread::sleep(Duration::from_millis(10)) }
+    core::wait_done();
     let _ = slint::quit_event_loop();
 }
 

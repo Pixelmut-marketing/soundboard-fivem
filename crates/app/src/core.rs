@@ -103,6 +103,11 @@ pub fn start(paths: Paths, with_audio: bool, on_view: impl Fn(View) + Send + 'st
 
 /// Der Kern hat nach `Quit` alles gesichert und die Geräte geschlossen
 pub static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Beim Beenden: wartet höchstens zwei Sekunden, bis der Kern gesichert hat. Meldet, ob er fertig wurde.
+pub fn wait_done() -> bool {
+    for _ in 0..200 { if DONE.load(Acquire) { return true } std::thread::sleep(Duration::from_millis(10)) }
+    DONE.load(Acquire)
+}
 
 fn low_priority() {
     #[cfg(windows)]
@@ -667,8 +672,7 @@ mod tests {
         tx.send(Msg::ToggleSound(id)).unwrap();
         wait(&|v| v.message.contains("Kein Audiogerät"));
         tx.send(Msg::Quit).unwrap();
-        std::thread::sleep(Duration::from_millis(400));
-        assert!(DONE.load(Acquire), "Beenden wartet auf das Sichern");
+        assert!(wait_done(), "Beenden wartet auf das Sichern");
         let c = Config::load(&paths);
         assert_eq!((c.preset, c.key_stop, c.sounds.len()), (1, Some(f1), 1));
         // Beschädigte Einstellungen werden aufgehoben, der letzte gute Stand kommt zurück

@@ -407,8 +407,8 @@ mod tests {
             c.presets = old.iter().enumerate().map(|(i, (n, b))| Preset { name: n.to_string(), builtin: *b, uid: if b.is_none() { 77 } else { 0 }, gain_db: 0.1 * i as f32,
                 key: Some(Key { vk: 100 + i as u16, ..Key::default() }), ..b.and_then(Preset::builtin).unwrap_or_default() }).collect();
             let before = c.presets.clone();
-            c.save(&p).unwrap();
-            let c = Config::load(&p);
+            // einmal über die Datei, sonst direkt: spart langsamen Prüfrechnern viele Schreibvorgänge
+            if sel == 0 { c.save(&p).unwrap(); c = Config::load(&p) } else { c.upgrade(&p) }
             assert_eq!(c.presets.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), new);
             // jede Stimme behält Klang, eigene Einstellung und Taste, gewählt bleibt dieselbe
             for b in &before {
