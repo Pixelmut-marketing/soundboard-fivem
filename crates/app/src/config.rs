@@ -24,25 +24,38 @@ pub struct Preset { pub name: String, pub key: Option<Key>, pub pitch: f32, pub 
     pub body: f32, pub horn: f32, pub space: f32, pub mask: f32, pub device: f32,
     /// Art des Stimmverzerrers (0 Schnarren, 1 Digitalchip, 2 Gehäuse)
     pub device_kind: u8,
-    /// Mitgeliefert: lässt sich anpassen und zurücksetzen, aber nicht löschen
-    pub builtin: Option<u8> }
+    /// Für weibliche Stimmen: hohe Stimmen zuerst in die Männerlage holen
+    pub female: bool,
+    /// Mitgeliefert: lässt sich umbenennen, anpassen und zurücksetzen, aber nicht löschen
+    pub builtin: Option<u8>,
+    /// Feste Nummer eigener Stimmen, damit Stream-Deck-Tasten auch nach dem Umbenennen passen (0 = noch keine)
+    pub uid: u32 }
 impl Default for Preset { fn default() -> Self { Self::from("", VoiceParams::CLEAN) } }
 impl Preset {
     pub fn from(name: &str, p: VoiceParams) -> Self {
         Self { name: name.into(), key: None, pitch: p.pitch, formant: p.formant, low_cut: p.low_cut, high_cut: p.high_cut, drive: p.drive, presence: p.presence,
-               noise: p.noise, squelch: p.squelch, rotor: p.rotor, compress: p.compress, gain_db: p.gain_db, body: p.body, horn: p.horn, space: p.space, mask: p.mask, device: p.device, device_kind: p.device_kind, builtin: None }
+               noise: p.noise, squelch: p.squelch, rotor: p.rotor, compress: p.compress, gain_db: p.gain_db, body: p.body, horn: p.horn, space: p.space, mask: p.mask, device: p.device, device_kind: p.device_kind, female: p.female, builtin: None, uid: 0 }
     }
     pub fn params(&self) -> VoiceParams {
         let c = |v: f32, a: f32, b: f32| if v.is_finite() { v.clamp(a, b) } else { a.max(0.0) };
         VoiceParams { pitch: c(self.pitch, -12.0, 12.0), formant: c(self.formant, -8.0, 8.0), low_cut: c(self.low_cut, 0.0, 2000.0),
             high_cut: if self.high_cut <= 0.0 { 0.0 } else { c(self.high_cut, 1200.0, 16000.0) }, drive: c(self.drive, 0.0, 1.0), presence: c(self.presence, 0.0, 1.0),
             noise: c(self.noise, 0.0, 1.0), squelch: c(self.squelch, 0.0, 1.0), rotor: c(self.rotor, 0.0, 1.0), compress: c(self.compress, 0.0, 1.0), gain_db: c(self.gain_db, -12.0, 12.0),
-            body: c(self.body, 0.0, 1.0), horn: c(self.horn, 0.0, 1.0), space: c(self.space, 0.0, 1.0), mask: c(self.mask, 0.0, 1.0), device: c(self.device, 0.0, 1.0), device_kind: self.device_kind.min(2) }
+            body: c(self.body, 0.0, 1.0), horn: c(self.horn, 0.0, 1.0), space: c(self.space, 0.0, 1.0), mask: c(self.mask, 0.0, 1.0), device: c(self.device, 0.0, 1.0), device_kind: self.device_kind.min(2), female: self.female }
+    }
+    /// Feste Kennung fürs Stream Deck, unabhängig vom Namen
+    pub fn key_id(&self) -> String { match self.builtin { Some(b) => format!("b{b}"), None => format!("c{}", self.uid) } }
+    /// Namen, unter denen eine mitgelieferte Stimme früher oder ab Werk hieß: Ältere Stream-Deck-Tasten merken sich nur den Namen
+    pub fn old_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = match self.builtin { Some(1) => vec!["Krimi".into()], Some(8) => vec!["Krimi Metall".into()], _ => vec![] };
+        v.extend(self.builtin.and_then(Self::builtin).map(|p| p.name));
+        v
     }
     /// Mitgelieferte Stimmen in der Reihenfolge der Anzeige. Die Nummer bleibt fest, auch wenn neue dazukommen
-    /// (die drei Krimi-Arten stehen zusammen, obwohl B und C erst später kamen).
+    /// oder welche wegfallen (7 war „Krimi Digital“ und wird nicht neu vergeben).
     pub fn builtins() -> Vec<Self> {
-        [(0, "Klar", VoiceParams::CLEAN), (1, "Krimi", VoiceParams::CRIME), (7, "Krimi Digital", VoiceParams::CRIME_DIGITAL), (8, "Krimi Metall", VoiceParams::CRIME_METAL),
+        [(0, "Klar", VoiceParams::CLEAN), (1, "Krimi Telefon", VoiceParams::CRIME), (9, "Krimi Telefon weiblich", VoiceParams::CRIME_FEMALE),
+         (8, "Krimi Normal", VoiceParams::CRIME_METAL), (10, "Krimi Normal weiblich", VoiceParams::CRIME_METAL_FEMALE),
          (2, "Heller", VoiceParams::BRIGHT), (3, "Dunkler", VoiceParams::DARK),
          (4, "Megafon", VoiceParams::MEGAPHONE), (5, "Funkgerät", VoiceParams::RADIO), (6, "Helikopter", VoiceParams::HELI)]
             .into_iter().map(|(i, n, p)| Self { builtin: Some(i), ..Self::from(n, p) }).collect()
@@ -78,7 +91,8 @@ pub struct Config {
 /// 4: Megafon wieder wie in 0.1.1, dazu Hall im Freien; Klar ist „Ohne Effekt“ und hat keine eigenen Einstellungen mehr
 /// 5: Musik macht in den Mitten Platz, Brustton und Verdichtung umgerechnet
 /// 6: Krimi ganz neu gebaut (voll, verständlich), dazu Krimi Digital und Krimi Metall direkt dahinter
-pub const VERSION: u32 = 6;
+/// 7: Krimi heißt Krimi Telefon, Krimi Metall heißt Krimi Normal, Krimi Digital entfällt; beide gibt es auch für weibliche Stimmen
+pub const VERSION: u32 = 7;
 impl Default for Config {
     fn default() -> Self {
         let s = Settings::default();
@@ -133,6 +147,27 @@ impl Config {
             if self.preset >= at { self.preset += add.len() }
             for (k, x) in add.into_iter().enumerate() { self.presets.insert(at + k, x) }
         }
+        // Neue Namen und die weiblichen Fassungen direkt dahinter. Klang, eigene Einstellungen und Tasten bleiben,
+        // ebenso die gewählte Stimme; war es Krimi Digital, gilt danach Krimi Telefon.
+        if self.version < 7 {
+            let (chosen, mut sel) = (self.preset, None);
+            let old = std::mem::take(&mut self.presets);
+            let has = |b: u8| old.iter().any(|x| x.builtin == Some(b));
+            let (has9, has10) = (has(9), has(10));
+            for (i, mut x) in old.into_iter().enumerate() {
+                if x.builtin == Some(7) { continue }
+                match x.builtin {
+                    Some(1) if x.name == "Krimi" => x.name = "Krimi Telefon".into(),
+                    Some(8) if x.name == "Krimi Metall" => x.name = "Krimi Normal".into(),
+                    _ => {}
+                }
+                if i == chosen { sel = Some(self.presets.len()) }
+                let more = match x.builtin { Some(1) if !has9 => Preset::builtin(9), Some(8) if !has10 => Preset::builtin(10), _ => None };
+                self.presets.push(x);
+                self.presets.extend(more);
+            }
+            self.preset = sel.or_else(|| self.presets.iter().position(|x| x.builtin == Some(1))).unwrap_or(0);
+        }
         self.version = VERSION;
     }
     pub fn new_id(&mut self) -> u32 { let i = self.next_id; self.next_id += 1; i }
@@ -158,7 +193,8 @@ impl Config {
     fn ready(mut c: Self, p: &Paths) -> Self {
         if c.presets.is_empty() { c.presets = Preset::builtins() }
         if c.version < VERSION { c.upgrade(p) }
-        c.next_id = c.next_id.max(1 + c.sounds.iter().map(|s| s.id).chain(c.songs.iter().map(|s| s.id)).max().unwrap_or(0));
+        c.next_id = c.next_id.max(1 + c.sounds.iter().map(|s| s.id).chain(c.songs.iter().map(|s| s.id)).chain(c.presets.iter().map(|p| p.uid)).max().unwrap_or(0));
+        for i in 0..c.presets.len() { if c.presets[i].builtin.is_none() && c.presets[i].uid == 0 { c.presets[i].uid = c.new_id() } }
         c
     }
     pub fn save(&self, p: &Paths) -> io::Result<()> {
@@ -262,8 +298,8 @@ mod tests {
         let c = Config::load(&p);
         assert_eq!((c.presets[0].params(), c.presets[0].key.map(|k| k.vk)), (VoiceParams::CLEAN, Some(116)));
         assert_eq!((c.presets[1].params(), c.presets[1].key.map(|k| k.vk)), (VoiceParams::CRIME, Some(118)), "Krimi ganz neu, Taste bleibt");
-        // dahinter die zwei Krimi-Arten, die mit 0.1.7 dazukamen
-        assert_eq!((c.presets[4].params(), c.presets[4].key.map(|k| k.vk)), (VoiceParams::MEGAPHONE, Some(117)));
+        // dahinter die Krimi-Arten, die später dazukamen
+        assert_eq!((c.presets[5].params(), c.presets[5].key.map(|k| k.vk)), (VoiceParams::MEGAPHONE, Some(117)));
         assert_eq!(VoiceParams::MEGAPHONE.horn, 0.0);
         assert!(c.duck, "Musik macht beim Update Platz für die Stimme");
         assert_eq!(c.presets[1].body, VoiceParams::CRIME.body, "Brustton auf die neue Wirkung umgerechnet");
@@ -279,11 +315,44 @@ mod tests {
             {"name":"Meine","pitch":-3.0,"device":0.5}],"preset":2}"#).unwrap();
         let c = Config::load(&p);
         assert_eq!((c.presets[1].params(), c.presets[1].key.map(|k| k.vk)), (VoiceParams::CRIME, Some(118)));
-        // die zwei weiteren Krimi-Arten stehen direkt dahinter, die eigene Stimme rückt nach
-        assert_eq!((c.presets[2].params(), c.presets[2].name.as_str()), (VoiceParams::CRIME_DIGITAL, "Krimi Digital"));
-        assert_eq!((c.presets[3].params(), c.presets[3].name.as_str()), (VoiceParams::CRIME_METAL, "Krimi Metall"));
-        assert_eq!((c.presets[4].pitch, c.presets[4].device), (-3.0, 0.5));
-        assert_eq!(c.preset, 4, "die eigene Stimme bleibt gewählt");
+        // die weiteren Krimi-Arten stehen direkt dahinter, die eigene Stimme rückt nach
+        assert_eq!((c.presets[2].params(), c.presets[2].name.as_str()), (VoiceParams::CRIME_FEMALE, "Krimi Telefon weiblich"));
+        assert_eq!((c.presets[3].params(), c.presets[3].name.as_str()), (VoiceParams::CRIME_METAL, "Krimi Normal"));
+        assert_eq!((c.presets[5].pitch, c.presets[5].device), (-3.0, 0.5));
+        assert_eq!(c.preset, 5, "die eigene Stimme bleibt gewählt");
+    }
+    /// Stand von 0.1.15: neue Namen, Digital weg, weibliche Fassungen dazu. Einstellungen, Tasten und Wahl bleiben.
+    #[test]
+    fn krimi_umbenannt_und_weiblich_dazu() {
+        let root = std::env::temp_dir().join(format!("sb-config-upgrade-7-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for d in ["sounds", "songs"] { fs::create_dir_all(root.join(d)).unwrap(); }
+        let p = Paths { root };
+        let file = |sel: usize| format!(r#"{{"version":6,"preset":{sel},"next_id":5,"presets":[{{"name":"Klar","builtin":0}},
+            {{"name":"Krimi","builtin":1,"pitch":-4.0,"formant":-2.5,"mask":1.0,"device":0.3,"key":{{"vk":118}}}},
+            {{"name":"Krimi Digital","builtin":7,"device_kind":1,"mask":1.0,"key":{{"vk":119}}}},
+            {{"name":"Krimi Metall","builtin":8,"pitch":-5.0,"device_kind":2,"mask":1.0,"key":{{"vk":120}}}},
+            {{"name":"Heller","builtin":2,"pitch":4.0}},{{"name":"Digital 2","pitch":-5.0,"device":0.7,"device_kind":1,"mask":1.0}}]}}"#);
+        for (sel, want) in [(0, "Klar"), (1, "Krimi Telefon"), (2, "Krimi Telefon"), (3, "Krimi Normal"), (4, "Heller"), (5, "Digital 2")] {
+            fs::write(p.config(), file(sel)).unwrap();
+            let c = Config::load(&p);
+            assert_eq!(c.presets.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(),
+                ["Klar", "Krimi Telefon", "Krimi Telefon weiblich", "Krimi Normal", "Krimi Normal weiblich", "Heller", "Digital 2"]);
+            assert_eq!(c.presets[c.preset].name, want);
+            assert_eq!((c.presets[1].pitch, c.presets[1].device, c.presets[1].key.map(|k| k.vk)), (-4.0, 0.3, Some(118)), "eigene Einstellung und Taste bleiben");
+            assert_eq!(c.presets[3].key.map(|k| k.vk), Some(120));
+            assert_eq!((c.presets[2].params(), c.presets[4].params()), (VoiceParams::CRIME_FEMALE, VoiceParams::CRIME_METAL_FEMALE));
+            assert!(!c.presets[1].params().female && !c.presets[3].params().female, "bisherige Effekte bleiben, wie sie sind");
+            assert_eq!(c.presets[6].params().device_kind, 1, "eigene Stimme mit Digitalklang klingt weiter so");
+            assert_eq!((c.presets[6].uid, c.next_id), (5, 6), "eigene Stimme bekommt eine feste Nummer");
+            // Umbenannt und gespeichert: bleibt so
+            let mut c = c;
+            c.presets[1].name = "Mein Krimi".into();
+            c.save(&p).unwrap();
+            let c = Config::load(&p);
+            assert_eq!((c.presets.len(), c.presets[1].name.as_str(), c.presets[6].uid), (7, "Mein Krimi", 5));
+        }
+        fs::remove_dir_all(&p.root).unwrap();
     }
     #[test]
     fn stand_0_1_2_behaelt_titel_und_stimmen() {

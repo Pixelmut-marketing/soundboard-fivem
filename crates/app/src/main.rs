@@ -80,8 +80,9 @@ fn note(builtin: Option<u8>) -> &'static str {
     match builtin {
         Some(0) => "Deine Stimme, sauber, ohne Effekt",
         Some(1) => "Stimmverzerrer, der schnarrt",
-        Some(7) => "Stimmverzerrer mit Digitalchip",
-        Some(8) => "Stimmverzerrer mit Blechgehäuse",
+        Some(9) => "Tief und dunkel, für weibliche Stimmen",
+        Some(8) => "Stimmverzerrer, voll und tief",
+        Some(10) => "Noch dunkler, für weibliche Stimmen",
         Some(2) => "Höher und heller",
         Some(3) => "Tiefer und voller, mit mehr Brust",
         Some(4) => "Durchsage auf offener Straße, mit Hall",
@@ -141,7 +142,7 @@ fn apply(a: &mut App) {
     w.set_picking(v.full.is_some());
     if let Some(x) = c.sounds.iter().find(|x| x.id == a.sel) { w.set_edit(Edit { id: x.id as i32, name: s(&x.name), page: s(&x.page), key: key(&x.key), db: x.db }) }
     let p = &c.presets[c.preset];
-    w.set_voice(Voice { index: c.preset as i32, kind: p.builtin.map(|b| if b == 7 || b == 8 { 1 } else { b as i32 }).unwrap_or(-1), name: s(&p.name), note: s(note(p.builtin)), key: key(&p.key), builtin: p.builtin.is_some(),
+    w.set_voice(Voice { index: c.preset as i32, kind: p.builtin.map(|b| if matches!(b, 8..=10) { 1 } else { b as i32 }).unwrap_or(-1), name: s(&p.name), note: s(note(p.builtin)), key: key(&p.key), builtin: p.builtin.is_some(),
         pitch: p.pitch, formant: p.formant, low: p.low_cut, high: if p.high_cut <= 0.0 { 12_000.0 } else { p.high_cut },
         drive: p.drive, presence: p.presence, noise: p.noise, squelch: p.squelch, rotor: p.rotor, compress: p.compress, gain: p.gain_db, body: p.body, horn: p.horn, space: p.space, device: p.device });
     w.set_mix(Mix { mic: c.mic_db, music: c.music_db, music_me: c.music_me_db, sounds: c.sounds_db, monitor: c.monitor_db, reverb: c.reverb, size: c.reverb_size, self_listen: c.self_listen, echo: c.echo, gate: c.gate, auto: c.auto_level, duck: c.duck, light: c.light, tray: c.close_to_tray });

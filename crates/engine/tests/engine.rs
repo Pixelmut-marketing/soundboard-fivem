@@ -138,7 +138,7 @@ fn krimi_laesst_die_echte_stimme_nie_durch() {
     assert!(r.abs() < 0.2, "Flüstern kommt unverändert durch: {r}");
     assert!(lvl > -9.0, "Flüstern verschluckt: {lvl}");
     // auch mit jeder Art Stimmverzerrer bleibt Flüstern hörbar und verstellt
-    for full in [full, VoiceParams::CRIME_DIGITAL, VoiceParams::CRIME_METAL] {
+    for full in [full, VoiceParams::CRIME_DIGITAL, VoiceParams::CRIME_METAL, VoiceParams::CRIME_FEMALE, VoiceParams::CRIME_METAL_FEMALE] {
         let y = run_with(full, &x);
         let (r, lvl) = (same(&x[s..e], &y[s..e]), lin_to_db(rms(&y[s..e]) / rms(&x[s..e])));
         println!("krimi ganz (Art {}), Flüstern: Übereinstimmung {r:.2}, Pegel {lvl:+.1} dB", full.device_kind);
@@ -170,6 +170,93 @@ fn krimi_laesst_die_echte_stimme_nie_durch() {
     }
     println!("krimi Wortanfänge: echte Tonhöhe höchstens {worst:+.1} dB gegen die verstellte");
     assert!(worst < -6.0, "Wortanfang mit echter Stimme: {worst} dB");
+    // Dasselbe mit der Fassung für weibliche Stimmen, deren Abstand nicht fest ist. Gemessen werden die
+    // Stimmstöße (Hüllkurve, unabhängig vom Klang des Mundraums): Wiederholen sie sich im Abstand der echten oder
+    // der verstellten Periode? 1 = genau, 0 oder negativ = gar nicht.
+    let pulses = |x: &[f32]| -> Vec<f32> {
+        let mut l = [biquad::Biquad::lowpass(FS, 400.0); 2];
+        x.iter().map(|v| { let a = l[0].run(v.abs()); l[1].run(a) }).collect()
+    };
+    let period = |x: &[f32], hz: f32| {
+        let m = x.iter().sum::<f32>() / x.len() as f32;
+        let x: Vec<f32> = x.iter().map(|v| v - m).collect();
+        let c = (FS / hz) as usize;
+        (c - c / 40..=c + c / 40).map(|l| {
+            let (a, b) = (&x[..x.len() - l], &x[l..]);
+            a.iter().zip(b).map(|(p, q)| p * q).sum::<f32>() / (energy(a) * energy(b)).sqrt().max(1e-12)
+        }).fold(-1.0, f32::max)
+    };
+    for real in [185.0f32, 196.0, 220.0, 262.0] {
+        let mut x = vec![0f32; 0];
+        for _ in 0..12 { x.extend(vowel(real, 0.18)); x.extend(vec![0.0; 9_600]); }
+        let (y, x) = (pulses(&run_with(VoiceParams { female: true, ..p }, &x)), pulses(&x));
+        let (mut plain, mut worst, mut weak) = (1f32, -1f32, 1f32);
+        for k in 0..12 {
+            let at = k * 18_240 + 480..k * 18_240 + 3_360;
+            plain = plain.min(period(&x[at.clone()], real));
+            worst = worst.max(period(&y[at.clone()], real));
+            weak = weak.min(period(&y[at], engine::pitch::HOME * (p.pitch / 12.0).exp2()));
+        }
+        println!("krimi Wortanfänge {real} Hz: echte Tonhöhe höchstens {worst:.2} (unverstellt {plain:.2}), verstellte mindestens {weak:.2}");
+        assert!(plain > 0.8, "das Maß erkennt die echte Stimme nicht: {plain}");
+        assert!(worst < 0.3 && weak > worst, "Wortanfang mit echter Stimme: {real} Hz, {worst} {weak}");
+    }
+}
+
+/// Die Krimi-Fassungen für weibliche Stimmen verstellen tiefe Stimmen genau um den Regler, hohe holen sie vorher in
+/// die Lage einer Männerstimme.
+#[test]
+fn krimi_holt_hohe_stimmen_in_die_maennerlage() {
+    for full in [VoiceParams::CRIME_FEMALE, VoiceParams::CRIME_METAL_FEMALE] {
+        // ohne Schnarren, das absichtlich jede zweite Periode schwächt
+        let p = VoiceParams { device: 0.0, ..full };
+        let low = (p.pitch / 12.0).exp2();
+        // (230 Hz fehlt: Bei diesem künstlichen Vokal trifft dort der dritte Teilton genau den Formanten, und die
+        // Erkennung liest eine Quinte zu hoch. Echte Stimmen klingen nie so scharf.)
+        for real in [85.0f32, 100.0, 120.0, 145.0, 190.0, 200.0, 220.0, 250.0, 280.0] {
+            let x = vowel(real, 1.5);
+            let mut c = VoiceChain::new();
+            c.restart(p);
+            let y: Vec<f32> = x.iter().map(|v| c.run(*v, true)).collect();
+            let got = f0(&y[36_000..]);
+            let want = if real <= 145.0 { real * low } else { engine::pitch::HOME * low };
+            println!("krimi {real} Hz: {got:.1} Hz (soll {want:.1})");
+            assert!((got / want - 1.0).abs() < 0.05, "{real}: {got} statt {want}");
+            // gleich laut und ohne Aussetzer
+            let lvl = lin_to_db(rms(&y[36_000..]) / rms(&x[36_000..]));
+            let min = y[36_000..].chunks(2_400).map(rms).fold(f32::MAX, f32::min);
+            assert!(lvl.abs() < 6.0 && min > 0.5 * rms(&y[36_000..]), "{real}: Pegel {lvl} dB, leiseste Stelle {min}");
+        }
+    }
+    // Erster Laut zu hoch (Quietscher), dann eine Männerstimme: nach kurzer Zeit wieder genau beim Regler
+    {
+        let p = VoiceParams { device: 0.0, ..VoiceParams::CRIME_FEMALE };
+        let mut c = VoiceChain::new();
+        c.restart(p);
+        let mut x = vowel(220.0, 0.1);
+        x.extend(vowel(100.0, 1.4));
+        let y: Vec<f32> = x.iter().map(|v| c.run(*v, true)).collect();
+        let (got, want) = (f0(&y[36_000..]), 100.0 * (p.pitch / 12.0).exp2());
+        println!("krimi nach Quietscher: {got:.1} Hz (soll {want:.1})");
+        assert!((got / want - 1.0).abs() < 0.03, "{got} statt {want}");
+    }
+    // Alle Reglerstellungen mit hoher Stimme: kein Absturz, nichts läuft davon
+    for pitch in [-12.0f32, -5.0, -1.0, 0.0, 6.0] {
+        for formant in [-12.0f32, 0.0, 12.0] {
+            let mut c = VoiceChain::new();
+            c.restart(VoiceParams { pitch, formant, ..VoiceParams::CRIME_FEMALE });
+            let pk = vowel(260.0, 0.5).iter().map(|v| c.run(*v, true).abs()).fold(0f32, f32::max);
+            assert!(pk.is_finite() && pk < 2.0, "{pitch} {formant}: {pk}");
+        }
+    }
+    // Andere Effekte bleiben beim festen Abstand
+    for p in [VoiceParams::DARK, VoiceParams::BRIGHT, VoiceParams { device: 0.0, ..VoiceParams::CRIME }, VoiceParams { device: 0.0, ..VoiceParams::CRIME_METAL }] {
+        let mut c = VoiceChain::new();
+        c.restart(p);
+        let y: Vec<f32> = vowel(220.0, 1.5).iter().map(|v| c.run(*v, true)).collect();
+        let (got, want) = (f0(&y[36_000..]), 220.0 * (p.pitch / 12.0).exp2());
+        assert!((got / want - 1.0).abs() < 0.03, "{got} statt {want}");
+    }
 }
 
 #[test]
@@ -178,7 +265,7 @@ fn presets_sind_sauber() {
     // und Verdichtung eingeschwungen sind)
     let x = vowel(130.0, 5.0);
     for (n, p) in [("klar", VoiceParams::CLEAN), ("krimi", VoiceParams::CRIME), ("krimi digital", VoiceParams::CRIME_DIGITAL), ("krimi metall", VoiceParams::CRIME_METAL),
-                   ("heller", VoiceParams::BRIGHT), ("dunkler", VoiceParams::DARK), ("megafon", VoiceParams::MEGAPHONE), ("funk", VoiceParams::RADIO), ("heli", VoiceParams::HELI)] {
+                   ("krimi telefon weiblich", VoiceParams::CRIME_FEMALE), ("krimi normal weiblich", VoiceParams::CRIME_METAL_FEMALE), ("heller", VoiceParams::BRIGHT), ("dunkler", VoiceParams::DARK), ("megafon", VoiceParams::MEGAPHONE), ("funk", VoiceParams::RADIO), ("heli", VoiceParams::HELI)] {
         let mut lev = Leveler::new(TARGET_LUFS);
         let mut c = VoiceChain::new();
         c.restart(p);
@@ -514,7 +601,7 @@ fn mischer_wechsel_ohne_knacken_und_grenze() {
     let (mut m, mut h) = mixer();
     let _ = h.cmd.push(Cmd::Settings(Settings { gate: false, reverb: 0.4, ..Default::default() }));
     let x = vowel(140.0, 12.0);
-    let ps = [VoiceParams::CRIME, VoiceParams::RADIO, VoiceParams::CRIME_DIGITAL, VoiceParams::HELI, VoiceParams::CLEAN, VoiceParams::CRIME_METAL, VoiceParams::MEGAPHONE, VoiceParams::BRIGHT];
+    let ps = [VoiceParams::CRIME, VoiceParams::CRIME_FEMALE, VoiceParams::RADIO, VoiceParams::CRIME_METAL_FEMALE, VoiceParams::CRIME_DIGITAL, VoiceParams::HELI, VoiceParams::CLEAN, VoiceParams::CRIME_METAL, VoiceParams::MEGAPHONE, VoiceParams::BRIGHT];
     let mut all = Vec::new();
     for (b, c) in x.chunks_exact(256).enumerate() {
         if b % 350 == 100 { let _ = h.cmd.push(Cmd::Preset(ps[(b / 350) % ps.len()])); }
@@ -528,12 +615,13 @@ fn mischer_wechsel_ohne_knacken_und_grenze() {
 
 #[test]
 fn rechenlast() {
-    let x = vowel(130.0, 20.0);
-    for (n, p) in [("klar", VoiceParams::CLEAN), ("krimi", VoiceParams::CRIME), ("krimi digital", VoiceParams::CRIME_DIGITAL), ("krimi metall", VoiceParams::CRIME_METAL),
+    let (low, high) = (vowel(130.0, 20.0), vowel(220.0, 20.0));
+    for (n, p) in [("klar", VoiceParams::CLEAN), ("krimi", VoiceParams::CRIME), ("krimi telefon weiblich, hohe Stimme", VoiceParams::CRIME_FEMALE), ("krimi normal weiblich, hohe Stimme", VoiceParams::CRIME_METAL_FEMALE), ("krimi digital", VoiceParams::CRIME_DIGITAL), ("krimi metall", VoiceParams::CRIME_METAL),
                    ("megafon", VoiceParams::MEGAPHONE), ("funk", VoiceParams::RADIO), ("heli", VoiceParams::HELI)] {
         let (mut m, mut h) = mixer();
         let _ = h.cmd.push(Cmd::Settings(Settings { reverb: 0.3, ..Default::default() }));
         let _ = h.cmd.push(Cmd::Preset(p));
+        let x = if n.contains("hohe") { &high } else { &low };
         let t = Instant::now();
         for c in x.chunks_exact(240) { let (mut o, mut mo) = ([0f32; 240], [[0f32; 2]; 240]); m.render(c, &mut o, &mut mo); }
         println!("{n:6}: {:.2} % eines Kerns (dieser Rechner)", t.elapsed().as_secs_f64() / 20.0 * 100.0);
@@ -556,7 +644,7 @@ fn klar_bleibt_klar_nach_allen_effekten() {
     let run = |cycle: bool| {
         let (mut m, mut h) = mixer();
         let _ = h.cmd.push(Cmd::Settings(Settings::default()));
-        let ps = [VoiceParams::CRIME, VoiceParams::CRIME_DIGITAL, VoiceParams::CRIME_METAL, VoiceParams::BRIGHT, VoiceParams::DARK, VoiceParams::MEGAPHONE, VoiceParams::RADIO, VoiceParams::HELI, VoiceParams::CLEAN];
+        let ps = [VoiceParams::CRIME, VoiceParams::CRIME_FEMALE, VoiceParams::CRIME_METAL_FEMALE, VoiceParams::CRIME_METAL, VoiceParams::BRIGHT, VoiceParams::DARK, VoiceParams::MEGAPHONE, VoiceParams::RADIO, VoiceParams::HELI, VoiceParams::CLEAN];
         let mut out = Vec::new();
         for (b, c) in x.chunks_exact(240).enumerate() {
             // alle 0,6 s ein anderes Preset, ab 4,2 s wieder Klar
@@ -962,7 +1050,7 @@ fn jeder_regler_wirkt() {
         ("Trichter", 0.0, 1.0, |p, v| p.horn = v),
     ];
     let mut weak = Vec::new();
-    for (name, base) in [("Krimi", VoiceParams::CRIME), ("Krimi Digital", VoiceParams::CRIME_DIGITAL), ("Krimi Metall", VoiceParams::CRIME_METAL), ("Heller", VoiceParams::BRIGHT), ("Dunkler", VoiceParams::DARK),
+    for (name, base) in [("Krimi", VoiceParams::CRIME), ("Krimi Digital", VoiceParams::CRIME_DIGITAL), ("Krimi Metall", VoiceParams::CRIME_METAL), ("Krimi Telefon weiblich", VoiceParams::CRIME_FEMALE), ("Krimi Normal weiblich", VoiceParams::CRIME_METAL_FEMALE), ("Heller", VoiceParams::BRIGHT), ("Dunkler", VoiceParams::DARK),
                          ("Megafon", VoiceParams::MEGAPHONE), ("Funkgerät", VoiceParams::RADIO), ("Helikopter", VoiceParams::HELI)] {
         for (label, lo, hi, set) in sliders {
             if label == "Verdichtung" { continue }

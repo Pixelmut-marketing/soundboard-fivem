@@ -92,11 +92,17 @@ component Chip inherits Rectangle {
     background: root.p.active ? T.accent.with-alpha(0.12) : t.pressed ? T.line : t.has-hover ? T.hover : T.raised;
     animate background, border-color { duration: 90ms; }
     t := TouchArea { mouse-cursor: pointer; clicked => { root.pick(); } double-clicked => { root.tune(); } }
-    if root.p.active: Rectangle { x: 11px; y: (parent.height - 6px) / 2; width: 6px; height: 6px; border-radius: 3px; background: T.accent; }
+    if root.p.active && !root.long: Rectangle { x: 11px; y: (parent.height - 6px) / 2; width: 6px; height: 6px; border-radius: 3px; background: T.accent; }
     if !root.p.active && root.icon != "": Ico { x: 12px; y: (parent.height - 12px) / 2; size: 12px; kind: root.icon; tint: t.has-hover ? T.text : T.dim; }
-    Txt { x: root.p.active ? 24px : root.icon != "" ? 32px : 12px; width: parent.width - self.x - (root.p.key != "" ? 52px : 10px); height: 100%; font-size: 14px;
-        text: root.p.name; color: root.p.active ? T.accent : t.has-hover ? T.text : T.text; }
-    if root.p.key != "": Badge { x: parent.width - self.width - 8px; y: (parent.height - self.height) / 2; text: root.p.key; }
+    // Passt der Name nicht in eine Zeile, steht er kleiner in zwei: „Krimi Telefon / weiblich“ statt „Krimi T…“
+    // (dann ohne Punkt, Rahmen und Farbe zeigen die Wahl)
+    one := Txt { visible: false; font-size: 14px; text: root.p.name; }
+    property <length> left: root.p.active && !root.long ? 24px : root.icon != "" ? 32px : 12px;
+    property <length> room: root.width - (root.p.key != "" ? badge.width + 12px : 10px);
+    property <bool> long: one.preferred-width > root.room - (root.p.active ? 24px : root.icon != "" ? 32px : 12px);
+    Txt { x: root.left; width: root.room - self.x; height: 100%; font-size: root.long ? 12px : 14px; wrap: root.long ? word-wrap : no-wrap;
+        text: root.p.name; color: root.p.active ? T.accent : T.text; }
+    badge := Badge { visible: root.p.key != ""; x: parent.width - self.width - 8px; y: (parent.height - self.height) / 2; text: root.p.key; }
 }
 
 component PanelHead inherits HorizontalLayout {
@@ -321,37 +327,39 @@ export component AppWindow inherits Window {
             vertical-stretch: 1;
 
             // ── Stimme ──
-            VerticalLayout {
+            vc := VerticalLayout {
                 width: 290px;
-                padding: 18px; padding-top: 12px; spacing: 0px;
+                // niedriges Fenster: Abstände enger, damit alle mitgelieferten Stimmen sichtbar bleiben
+                property <bool> tight: root.height < 660px;
+                padding: 18px; padding-top: 12px; padding-bottom: self.tight ? 12px : 18px; spacing: 0px;
                 HorizontalLayout {
                     height: 34px;
                     Cap { text: "STIMME"; horizontal-stretch: 1; }
                     VerticalLayout { alignment: center; Btn { icon: "setup"; text: "Feinabstimmung"; clicked => { root.tuning = true; } } }
                 }
-                Txt { height: 22px; font-size: 13px; color: T.dim; text: root.voice.note; }
-                Rectangle { height: 6px; }
+                Txt { height: vc.tight ? 18px : 22px; font-size: 13px; color: T.dim; text: root.voice.note; }
+                Rectangle { height: vc.tight ? 2px : 6px; }
                 // Effekt beenden: führt immer zurück zur eigenen Stimme, auch per Taste
                 Chip {
-                    height: 42px;
+                    height: vc.tight ? 34px : 42px;
                     p: { index: root.clean.index, name: root.clean.active ? "Ohne Effekt" : "Effekt beenden", note: "", key: root.clean.key, active: root.clean.active };
                     icon: "close";
                     pick => { root.preset(root.clean.index); }
                     tune => { root.preset(root.clean.index); root.tuning = true; }
                 }
-                Rectangle { height: 6px; }
+                Rectangle { height: vc.tight ? 4px : 6px; }
                 Rectangle {
-                    // so hoch wie die Stimmen, bei vielen eigenen Stimmen scrollbar. Die acht mitgelieferten
-                    // (vier Reihen) bleiben auch im kleinsten Fenster ohne Scrollen sichtbar: dort werden die
+                    // so hoch wie die Stimmen, bei vielen eigenen Stimmen scrollbar. Die neun mitgelieferten
+                    // (fünf Reihen) bleiben auch im kleinsten Fenster ohne Scrollen sichtbar: dort werden die
                     // Knöpfe etwas flacher statt dass eine Reihe verschwindet.
                     preferred-height: ceil(root.presets.length / 2) * 48px;
                     vertical-stretch: 0;
-                    min-height: min(ceil(root.presets.length / 2) * 48px - 6px, 142px);
+                    min-height: min(ceil(root.presets.length / 2) * 48px - 6px, 171px);
                     clip: true;
                     vg := Flickable {
-                        property <length> gap: 6px;
-                        // flacher, wenn die ersten vier Reihen sonst nicht ganz passen
-                        property <length> th: max(31px, min(42px, (self.height + self.gap) / min(4, ceil(root.presets.length / 2)) - self.gap));
+                        property <length> gap: vc.tight ? 4px : 6px;
+                        // flacher, wenn die ersten fünf Reihen sonst nicht ganz passen
+                        property <length> th: max(31px, min(42px, (self.height + self.gap) / min(5, ceil(root.presets.length / 2)) - self.gap));
                         property <length> tw: (self.width - self.gap) / 2;
                         content-height: ceil(root.presets.length / 2) * (self.th + self.gap);
                         for p[i] in root.presets: Chip {
@@ -363,7 +371,7 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
-                Rectangle { height: 6px; }
+                Rectangle { height: vc.tight ? 4px : 6px; }
                 // Die zwei Regler, die bei dieser Stimme am meisten bewirken
                 VerticalLayout {
                     height: 92px; spacing: 4px;
@@ -379,7 +387,7 @@ export component AppWindow inherits Window {
                     if root.kind == 6: Fader { label: "Rotor"; step: 0.01; scale: 100; unit: " %"; zero: "aus"; value: root.voice.rotor; moved(v) => { root.param("rotor", v); } }
                     if root.kind == 6: Fader { label: "Rauschen"; step: 0.01; scale: 100; unit: " %"; zero: "aus"; value: root.voice.noise; moved(v) => { root.param("noise", v); } }
                 }
-                Rectangle { vertical-stretch: 1; min-height: 8px; }
+                Rectangle { vertical-stretch: 1; min-height: vc.tight ? 4px : 8px; }
                 Rectangle { height: 1px; background: T.line; }
                 Rectangle { height: 6px; }
                 Fader { label: "Lautstärke deiner Stimme"; lo: -18; hi: 12; unit: " dB"; sign: true; zero: "0 dB"; value: root.mix.mic; level: root.lv-voice; moved(v) => { root.level("mic", v); } }
@@ -655,7 +663,7 @@ export component AppWindow inherits Window {
                         text: "Mit dieser Taste beendest du jeden Effekt sofort, auch mitten im Spiel. Deine Stimme klingt dann wieder ganz normal."; }
                     KeyBtn { key: root.voice.key; waiting: root.capture == "preset"; available: root.hotkeys; set => { root.capture-key("preset"); } clear => { root.clear-key("preset"); } }
                 }
-                if !root.voice.builtin: Field { hint: "Name"; value: root.voice.name; key: root.voice.index; edited(t) => { root.rename-preset(t); } }
+                if root.kind != 0: Field { hint: "Name"; value: root.voice.name; key: root.voice.index; edited(t) => { root.rename-preset(t); } }
                 if root.kind != 0: HorizontalLayout {
                     spacing: 32px;
                     VerticalLayout {

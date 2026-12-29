@@ -54,6 +54,13 @@ const TEXT = {
 	'mute': 'Schaltet dein Mikrofon stumm und wieder an, wie die Stumm-Taste in Decoy. Die Taste leuchtet rot, solange du stumm bist. Sounds und Musik laufen weiter.',
 };
 
+/** Gewählte Stimme: feste Kennung, bei älteren Tasten über den (früheren) Namen gefunden */
+function voiceKey() {
+	const l = (board && board.voices) || [];
+	const v = (settings.id != null && l.find((v) => v.id === settings.id)) || l.find((v) => !v.alias && v.name === settings.name) || l.find((v) => v.name === settings.name);
+	return v ? v.id || v.name : settings.id != null ? settings.id : settings.name;
+}
+
 function save() { ws.send(JSON.stringify({ event: 'setSettings', context: uuid, payload: settings })); }
 
 function fill() {
@@ -72,9 +79,9 @@ function fill() {
 	$('pick-label').textContent = pick[0];
 	const sel = $('pick');
 	sel.textContent = '';
-	const items = ((board && board[pick[1]]) || []).filter((x) => !x.off).map((x) =>
-		k === 'voice' ? { v: x.name, t: x.name } : { v: String(x.id), t: k === 'song' ? x.title : x.name });
-	const cur = k === 'voice' ? settings.name : settings.id != null ? String(settings.id) : undefined;
+	const items = ((board && board[pick[1]]) || []).filter((x) => !x.off && !x.alias).map((x) =>
+		k === 'voice' ? { v: x.id || x.name, t: x.name } : { v: String(x.id), t: k === 'song' ? x.title : x.name });
+	const cur = k === 'voice' ? voiceKey() : settings.id != null ? String(settings.id) : undefined;
 	// gespeicherte Wahl zeigen, auch wenn Decoy gerade aus ist oder sie gelöscht wurde
 	if (cur !== undefined && !items.some((x) => x.v === cur)) {
 		const label = k === 'voice' ? settings.name : k === 'song' ? settings.title : settings.name;
@@ -88,7 +95,10 @@ function fill() {
 $('pick').addEventListener('change', (e) => {
 	const v = e.target.value, k = kind();
 	if (v === '') return;
-	if (k === 'voice') settings.name = v;
+	if (k === 'voice') {
+		const x = ((board && board.voices) || []).find((x) => !x.alias && (x.id || x.name) === v);
+		if (x) { settings.name = x.name; if (x.id) settings.id = x.id; else delete settings.id; }
+	}
 	else {
 		settings.id = Number(v);
 		const list = (board && board[k === 'song' ? 'songs' : 'sounds']) || [];

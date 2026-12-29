@@ -241,7 +241,7 @@ impl Core {
         playing.dedup();
         self.board.set(serde_json::json!({
             "sounds": self.cfg.sounds.iter().map(|s| serde_json::json!({ "id": s.id, "name": s.name })).collect::<Vec<_>>(),
-            "voices": self.cfg.presets.iter().enumerate().map(|(i, p)| serde_json::json!({ "i": i, "name": p.name, "off": p.builtin == Some(0) })).collect::<Vec<_>>(),
+            "voices": voices(&self.cfg.presets),
             "voice": self.cfg.preset,
             "songs": self.cfg.songs.iter().map(|s| serde_json::json!({ "id": s.id, "title": s.title })).collect::<Vec<_>>(),
             "music": music.map(|(id, paused)| serde_json::json!({ "song": id, "paused": paused })),
@@ -514,14 +514,15 @@ impl Core {
             }
             Msg::ResetPreset(i) => {
                 if let Some(b) = self.cfg.presets.get(i).and_then(|p| p.builtin) {
-                    if let Some(d) = Preset::builtin(b) { let key = self.cfg.presets[i].key; self.cfg.presets[i] = Preset { key, ..d } }
+                    // Klang ab Werk; Taste und eigener Name bleiben
+                    if let Some(d) = Preset::builtin(b) { let p = &mut self.cfg.presets[i]; *p = Preset { key: p.key, name: std::mem::take(&mut p.name), ..d } }
                     if i == self.cfg.preset { let p = self.params(); self.send(Cmd::Preset(p)) }
                     self.changed()
                 }
             }
             Msg::NewPreset => {
                 let mut p = self.cfg.presets[self.cfg.preset].clone();
-                p.builtin = None; p.key = None; p.name = format!("{} 2", p.name);
+                p.builtin = None; p.key = None; p.uid = self.cfg.new_id(); p.name = format!("{} 2", p.name);
                 self.cfg.presets.push(p);
                 self.cfg.preset = self.cfg.presets.len() - 1;
                 self.changed()
@@ -578,6 +579,18 @@ impl Core {
     }
 }
 
+/// Stimmen fürs Stream Deck. `id` bleibt beim Umbenennen gleich. Ältere Tasten kennen nur den Namen: Für sie stehen
+/// frühere Namen am Ende noch einmal in der Liste (`alias`), solange keine andere Stimme so heißt.
+fn voices(presets: &[Preset]) -> Vec<serde_json::Value> {
+    let mut v: Vec<_> = presets.iter().enumerate().map(|(i, p)| serde_json::json!({ "i": i, "id": p.key_id(), "name": p.name, "off": p.builtin == Some(0) })).collect();
+    for (i, p) in presets.iter().enumerate() {
+        for n in p.old_names() {
+            if !v.iter().any(|x| x["name"] == n.as_str()) { v.push(serde_json::json!({ "i": i, "id": p.key_id(), "name": n, "off": p.builtin == Some(0), "alias": true })) }
+        }
+    }
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -606,6 +619,19 @@ mod tests {
         wait(&|v| v.cfg.key_stop == Some(f1) && v.cfg.sounds[0].key.is_none());
         tx.send(Msg::Preset(1)).unwrap();
         wait(&|v| v.cfg.preset == 1);
+        // Auch mitgelieferte Stimmen lassen sich umbenennen; Zurücksetzen gilt nur dem Klang
+        tx.send(Msg::RenamePreset(1, "  Erpresser ".into())).unwrap();
+        tx.send(Msg::Param(Param::Pitch, -9.0)).unwrap();
+        wait(&|v| v.cfg.presets[1].name == "Erpresser" && v.cfg.presets[1].pitch == -9.0);
+        tx.send(Msg::RenamePreset(1, "  ".into())).unwrap();
+        tx.send(Msg::ResetPreset(1)).unwrap();
+        let v = wait(&|v| v.cfg.presets[1].pitch == -5.0);
+        assert_eq!((v.cfg.presets[1].name.as_str(), v.cfg.presets[1].builtin), ("Erpresser", Some(1)));
+        // Stream Deck: Kennung bleibt, alte Namen führen weiter zur selben Stimme
+        let deck = voices(&v.cfg.presets);
+        let find = |n: &str| deck.iter().find(|x| x["name"] == n).map(|x| (x["i"].as_u64().unwrap(), x["id"].as_str().unwrap().to_string()));
+        for n in ["Erpresser", "Krimi", "Krimi Telefon"] { assert_eq!(find(n), Some((1, "b1".into())), "{n}") }
+        assert_eq!((find("Krimi Metall"), find("Krimi Digital")), (Some((3, "b8".into())), None));
         tx.send(Msg::Link("kein link".into())).unwrap();
         wait(&|v| v.link.contains("https://"));
         tx.send(Msg::Mute).unwrap();

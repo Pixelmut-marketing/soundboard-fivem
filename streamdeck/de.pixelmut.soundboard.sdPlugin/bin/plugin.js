@@ -46,9 +46,11 @@ let ws;
 function send(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
 
 const list = (k) => (board && Array.isArray(board[k]) ? board[k] : []);
-function voiceIndex(s) {
-	const v = list('voices').find((v) => v.name === s.name);
-	return v ? v.i : null;
+/** Stimme zu einer Taste: über die feste Kennung, sonst über den Namen (ältere Tasten, auch mit früherem Namen) */
+function voiceOf(s) {
+	const l = list('voices');
+	const v = (s.id != null && l.find((v) => v.id === s.id)) || l.find((v) => !v.alias && v.name === s.name) || l.find((v) => v.name === s.name);
+	return v ? l.find((x) => !x.alias && x.i === v.i) || v : null;
 }
 const playing = () => (board && board.music) || null;
 /** Läuft dieser Sound gerade (auch mehrfach übereinander)? */
@@ -79,9 +81,14 @@ function paint(ctx) {
 		state = soundOn(s.id) ? 1 : 0;
 		img = s.again === 'stop' && state ? SOUND_STOP_IMG : null;
 	} else if (kind === 'voice') {
-		const i = voiceIndex(s);
-		state = board && i !== null && board.voice === i ? 1 : 0;
-		title = named ? s.name || 'Stimme wählen' : undefined;
+		const v = voiceOf(s);
+		state = v && board.voice === v.i ? 1 : 0;
+		title = named ? (v ? v.name : s.name || 'Stimme wählen') : undefined;
+		// Kennung und aktuellen Namen in der Taste merken: übersteht jedes Umbenennen
+		if (v && v.id && (s.id !== v.id || s.name !== v.name)) {
+			k.settings = { ...s, id: v.id, name: v.name };
+			send({ event: 'setSettings', context: ctx, payload: k.settings });
+		}
 	} else if (kind === 'voice-off') {
 		state = list('voices').some((v) => v.off && v.i === board.voice) ? 1 : 0;
 	} else if (kind === 'mute') {
@@ -113,7 +120,7 @@ async function press(ctx, action, s) {
 	let p = null;
 	// Sound: nochmal drücken startet neu (wie bisher) oder stoppt, je nach Einstellung der Taste
 	if (kind === 'sound') p = s.id != null && (!board || list('sounds').some((x) => x.id === s.id)) ? `/sound/${s.id}${s.again === 'stop' ? '/toggle' : ''}` : null;
-	else if (kind === 'voice') { const i = voiceIndex(s); p = i !== null ? `/voice/${i}` : null; }
+	else if (kind === 'voice') { const v = voiceOf(s); p = v ? `/voice/${v.i}` : null; }
 	else if (kind === 'voice-off') p = '/voice-off';
 	else if (kind === 'music') p = `/music/${['toggle', 'stop', 'restart'].includes(s.mode) ? s.mode : 'toggle'}`;
 	else if (kind === 'song') p = s.id == null ? null : m && m.song === s.id ? '/music/toggle' : `/song/${s.id}`;

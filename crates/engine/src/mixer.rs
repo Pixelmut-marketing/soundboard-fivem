@@ -182,6 +182,8 @@ impl Mixer {
         }
     }
     fn switch(&mut self, p: VoiceParams) {
+        let [a, b] = &mut self.chain;
+        if self.act == 0 { b.adopt(a) } else { a.adopt(b) }
         self.act ^= 1;
         self.chain[self.act].restart(p);
         self.xf = 0.0;

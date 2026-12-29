@@ -38,10 +38,13 @@ pub struct VoiceParams {
     pub device: f32,
     /// Art des Stimmverzerrers: 0 Schnarren, 1 Digitalchip, 2 Gehäuse (metallisch)
     pub device_kind: u8,
+    /// Für weibliche Stimmen: hohe Stimmen erst in die Männerlage holen (Tonhöhe, Mundraum, Klang), dann der
+    /// Effekt. Wirkt nur beim lückenlosen Verstellen; tiefe Stimmen bleiben auch damit unverändert.
+    pub female: bool,
 }
 
 impl VoiceParams {
-    pub const CLEAN: Self = Self { pitch: 0.0, formant: 0.0, low_cut: 0.0, high_cut: 0.0, drive: 0.0, presence: 0.0, noise: 0.0, squelch: 0.0, rotor: 0.0, compress: 0.0, gain_db: 0.0, body: 0.0, horn: 0.0, space: 0.0, mask: 0.0, device: 0.0, device_kind: 0 };
+    pub const CLEAN: Self = Self { pitch: 0.0, formant: 0.0, low_cut: 0.0, high_cut: 0.0, drive: 0.0, presence: 0.0, noise: 0.0, squelch: 0.0, rotor: 0.0, compress: 0.0, gain_db: 0.0, body: 0.0, horn: 0.0, space: 0.0, mask: 0.0, device: 0.0, device_kind: 0, female: false };
     /// Erpresser mit Stimmverzerrer: tief, voll statt Telefon, hörbar elektronisch, dabei jedes Wort verständlich.
     /// Lückenlos verstellt, auch beim Flüstern kommt nie die echte Stimme durch. Drei Arten des Geräts:
     /// Schnarren (A), Digitalchip (B), metallisches Gehäuse (C).
@@ -49,6 +52,10 @@ impl VoiceParams {
         gain_db: 0.0, mask: 1.0, device: 0.7, device_kind: 0, ..Self::CLEAN };
     pub const CRIME_DIGITAL: Self = Self { device_kind: 1, ..Self::CRIME };
     pub const CRIME_METAL: Self = Self { device_kind: 2, ..Self::CRIME };
+    /// Krimi für weibliche Stimmen, nach Gehör gewählt: beide tief, mit viel Bass und dunkler Stimmfarbe
+    /// (hohe Stimmen sind oben heller), die zweite noch dunkler. Beide klingen im Gehäuse, ohne starkes Schnarren.
+    pub const CRIME_FEMALE: Self = Self { female: true, pitch: -6.0, formant: -4.0, high_cut: 4500.0, body: 0.5, ..Self::CRIME_METAL };
+    pub const CRIME_METAL_FEMALE: Self = Self { formant: -5.0, high_cut: 3500.0, ..Self::CRIME_FEMALE };
     pub const BRIGHT: Self = Self { pitch: 4.0, formant: 2.0, ..Self::CLEAN };
     /// Dieselbe Person, nur tiefer und voller: Klangfarbe kaum verschoben, dafür Brustton
     pub const DARK: Self = Self { pitch: -3.0, formant: -1.0, body: 0.4, compress: 0.7, gain_db: -3.0, ..Self::CLEAN };
@@ -267,6 +274,8 @@ impl VoiceChain {
         c
     }
     pub fn params(&self) -> &VoiceParams { &self.p }
+    /// Beim Wechsel des Effekts: Stimmlage aus der bisherigen Kette mitnehmen
+    pub fn adopt(&mut self, o: &Self) { self.shift.adopt(&o.shift) }
     /// Parameter ändern, ohne den Klangzustand zu verlieren (Regler).
     pub fn set(&mut self, p: VoiceParams) {
         // Verdichtung kommt neu dazu: Ausgleich bei 0 dB beginnen
@@ -275,6 +284,7 @@ impl VoiceChain {
         self.shift.ratio = (p.pitch / 12.0).exp2();
         self.shift.formant = (p.formant / 12.0).exp2();
         self.shift.mask = p.mask > 0.5;
+        self.shift.female = p.female;
         self.shift.rasp = if p.device > 0.0 { DEV_A[(p.device_kind as usize).min(2)] * p.device.min(1.0) } else { 0.0 };
         for (i, q) in [0.541f32, 1.306].into_iter().enumerate() {
             if p.low_cut > 0.0 { self.hp[i].set_highpass(FS, p.low_cut, q); }

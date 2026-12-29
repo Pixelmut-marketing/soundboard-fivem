@@ -3,7 +3,7 @@
 	"Description": "Steuert Decoy: Sounds abspielen, Stimmen wählen, Mikrofon stumm schalten, Musik starten, stoppen und wechseln.",
 	"Author": "Pixelmut",
 	"UUID": "de.pixelmut.soundboard",
-	"Version": "1.1.0.0",
+	"Version": "1.2.0.0",
 	"SDKVersion": 2,
 	"CodePath": "bin/plugin.js",
 	"Nodejs": { "Version": "24" },

@@ -42,6 +42,15 @@ impl Biquad {
         self.set(a * ((a + 1.0) - (a - 1.0) * c + k), 2.0 * a * ((a - 1.0) - (a + 1.0) * c), a * ((a + 1.0) - (a - 1.0) * c - k),
                  (a + 1.0) + (a - 1.0) * c + k, -2.0 * ((a - 1.0) + (a + 1.0) * c), (a + 1.0) + (a - 1.0) * c - k);
     }
+    pub fn set_highshelf(&mut self, fs: f32, f: f32, db: f32) {
+        let a = 10f32.powf(db / 40.0);
+        let w = 2.0 * PI * (f / fs).min(0.49);
+        let (s, c) = w.sin_cos();
+        let al = s / 2.0 * SQRT_2;
+        let k = 2.0 * a.sqrt() * al;
+        self.set(a * ((a + 1.0) + (a - 1.0) * c + k), -2.0 * a * ((a - 1.0) + (a + 1.0) * c), a * ((a + 1.0) + (a - 1.0) * c - k),
+                 (a + 1.0) - (a - 1.0) * c + k, 2.0 * ((a - 1.0) - (a + 1.0) * c), (a + 1.0) - (a - 1.0) * c - k);
+    }
     pub fn bandpass(fs: f32, f: f32, q: f32) -> Self {
         let mut b = Self::default();
         let w = 2.0 * PI * (f / fs).min(0.49);
