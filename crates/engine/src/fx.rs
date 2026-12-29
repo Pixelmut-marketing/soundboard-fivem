@@ -247,6 +247,8 @@ pub struct VoiceChain {
     rotor: Rotor, rot_gain: f32,
     street: Street, device: Device,
     gain: f32,
+    /// Aus den Reglern vorab gerechnet: Ziel der Lautstärke, Verzerrung (Verstärkung, Versatz, Ausgleich)
+    gain_to: f32, drv: [f32; 4],
     /// Sprechpegel vor der Verdichtung (Leistung, über gut 1 s) und Zähler für das Nachführen der Schwelle
     lvl: f32, tick: u32,
     /// Pegel nach der Verdichtung (vor dem Ausgleich) und der Ausgleich selbst: Verdichtung ändert die
@@ -267,7 +269,7 @@ impl VoiceChain {
             comp: Compressor::new(3.0, 90.0), rng: Rng(0x9E37_79B9),
             nbp: [Biquad::highpass(FS, 500.0), Biquad::lowpass(FS, 2800.0)],
             was_open: false, open_env: 0.0, click: 0.0, tail: 0.0,
-            rotor: Rotor::new(), rot_gain: 0.0, street: Street::new(), device: Device::new(), gain: 1.0,
+            rotor: Rotor::new(), rot_gain: 0.0, street: Street::new(), device: Device::new(), gain: 1.0, gain_to: 1.0, drv: [0.0; 4],
             lvl: 1e-3, tick: 0, lvl_c: 1e-3, makeup: 1.0, seen: 0,
         };
         c.set(VoiceParams::CLEAN);
@@ -298,6 +300,9 @@ impl VoiceChain {
         self.horn[0].set_peak(FS, 2350.0, 3.5, p.horn * 9.0);
         self.horn[1].set_peak(FS, 3600.0, 4.5, p.horn * 6.0);
         self.post.set_lowpass(FS, if p.high_cut > 0.0 { p.high_cut * 1.15 } else { 18_000.0 }, 0.707);
+        self.gain_to = db_to_lin(p.gain_db);
+        let g = 1.0 + 18.0 * p.drive * p.drive;
+        self.drv = [g, 1.0 / (g.powf(0.62)), 0.08 * p.drive, (0.08 * p.drive).tanh()];
         // Schwelle folgt dem Sprechpegel (siehe `run`); die Aufholverstärkung gleicht die mittlere Absenkung aus
         self.comp.ratio = 1.0 + 5.0 * p.compress;
         self.comp.makeup = 0.0;
@@ -362,10 +367,9 @@ impl VoiceChain {
             y = c * self.makeup;
         }
         if p.drive > 0.0 {
-            let g = 1.0 + 18.0 * p.drive * p.drive;
-            let k = 1.0 / (g.powf(0.62));
             // leicht asymmetrisch, klingt nach Lautsprecher statt nach Synthesizer
-            let d = (y * g + 0.08 * p.drive).tanh() - (0.08 * p.drive).tanh();
+            let [g, k, o, t] = self.drv;
+            let d = (y * g + o).tanh() - t;
             y = self.post.run(d * k);
         }
         if p.noise > 0.0 || p.squelch > 0.0 {
@@ -385,7 +389,7 @@ impl VoiceChain {
         // und Verzerrung gelten nur der Stimme
         y += rot;
         self.was_open = open;
-        self.gain += (db_to_lin(p.gain_db) - self.gain) * 0.001;
+        self.gain += (self.gain_to - self.gain) * 0.001;
         let y = y * self.gain;
         // Hall im Freien zuletzt: die Straße wirft zurück, was aus dem Megafon kommt
         if p.space > 0.0 { y + self.street.run(y) * p.space } else { y }

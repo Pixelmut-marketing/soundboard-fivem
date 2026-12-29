@@ -13,13 +13,18 @@ const LAG_MAX: usize = 240; // 50 Hz: tiefe Stimmen fallen am Satzende bis 60 Hz
 const DN: usize = 1024;
 /// Kurzes Fenster für den Wortanfang (16 ms)
 const WIN_ONSET: usize = 192;
-/// Vorgriff beim lückenlosen Verstellen (16 ms): die Körner laufen so weit hinter dem Eingang her, dass die
+/// Vorgriff (16 ms): die Körner laufen so weit hinter dem Eingang her, dass die
 /// Tonhöhe eines Wortes schon erkannt ist, bevor sein erstes Korn entsteht. Liegt in der festen Verzögerung.
 const LOOK: f64 = 768.0;
 /// Halten über Erkennungslücken: höchstens so viele Prüfungen (je 5,3 ms, zusammen rund 40 ms)
 const HOLD_MAX: u32 = 8;
 /// und nur, solange die Tiefen nicht unter diesen Anteil der zuletzt sicheren Stimme fallen
 const HOLD_LEVEL: f32 = 0.25;
+/// Ohne erkannte Tonhöhe, aber mit so viel Tiefen (Anteil an der Energie), ist es kein Zischlaut, sondern Stimme
+/// (Knarren, allererster Stoß eines Wortes): Sie geht auch bei Heller, Dunkler und eigenen Stimmen nie unverstellt durch
+const DULL: f32 = 0.28;
+/// Platz für eine Periode samt Suchbereich beim Ausrichten der Marken
+const ALIGN: usize = 1200;
 
 /// Effekte für weibliche Stimmen (`female`, lückenlos nach unten verstellt): Eine hohe Stimme wird zuerst zur
 /// Männerstimme gemacht und bekommt dann denselben Effekt wie alle anderen. Dazu gehören Tonhöhe, Mundraum und Klang; nur tiefer gestellt klingt eine
@@ -60,6 +65,20 @@ fn tone() -> [Biquad; 4] {
     f[2].set_peak(FS, CLEAR.0, 1.0, CLEAR.1);
     f[3].set_highshelf(FS, AIR.0, AIR.1);
     f
+}
+
+/// So viele Verschiebungen auf einmal: Der Prozessor rechnet sie nebeneinander, jede für sich in derselben
+/// Reihenfolge wie einzeln. Das Ergebnis ist darum auf das letzte Bit gleich, nur viel schneller da.
+const LANES: usize = 16;
+/// Für LANES benachbarte Verschiebungen: Σ x·y und Σ y·y, mit y = buf[i..], buf[i+1..], …
+#[inline]
+fn dots(x: &[f32], buf: &[f32]) -> ([f32; LANES], [f32; LANES]) {
+    let (mut c, mut e) = ([0f32; LANES], [0f32; LANES]);
+    for (a, w) in x.iter().zip(buf.windows(LANES)) {
+        let w: &[f32; LANES] = w.try_into().unwrap();
+        for i in 0..LANES { c[i] += a * w[i]; e[i] += w[i] * w[i]; }
+    }
+    (c, e)
 }
 
 pub struct Shifter {
@@ -165,56 +184,61 @@ impl Shifter {
         let x = &buf[WIN + LAG_MAX - win..];
         let ex: f32 = x.iter().map(|v| v * v).sum();
         if ex < win as f32 * 1e-7 { return (r, -1.0) }
-        let mut best = 0f32;
-        for lag in LAG_MIN - 1..=LAG_MAX {
-            let o = WIN + LAG_MAX - win - lag;
-            let y = &buf[o..o + win];
-            let (mut c, mut e) = (0f32, 0f32);
-            for (a, b) in x.iter().zip(y) { c += a * b; e += b * b; }
-            r[lag] = 2.0 * c / (ex + e + 1e-9);
-            if lag >= LAG_MIN { best = best.max(r[lag]); }
+        // von der größten Verschiebung abwärts, je LANES auf einmal
+        let mut top = LAG_MAX;
+        loop {
+            let (c, e) = dots(x, &buf[WIN + LAG_MAX - win - top..]);
+            for i in 0..LANES { let lag = top - i; if lag >= LAG_MIN - 1 { r[lag] = 2.0 * c[i] / (ex + e[i] + 1e-9) } }
+            if top < LAG_MIN - 1 + LANES { break }
+            top -= LANES;
         }
+        let best = r[LAG_MIN..=LAG_MAX].iter().fold(0f32, |m, v| m.max(*v));
         (r, best)
     }
 
-    /// Beim lückenlosen Verstellen: Erkennung kurz ausgesetzt, die Stimme klingt aber weiter (Tiefen kaum
+    /// Erkennung kurz ausgesetzt, die Stimme klingt aber weiter (Tiefen kaum
     /// schwächer)? Dann die letzte Tonhöhe halten, statt mitten im Vokal auf die Rückfallebene zu springen. Der
     /// Sprung änderte den Klang schlagartig, das klang wie ein Sprachfehler. Bei Zischlauten und Pausen fehlen
     /// die Tiefen, dort endet das Halten sofort.
     fn hold(&mut self, ex: f32) -> bool {
-        if !(self.mask && self.voiced && self.held < HOLD_MAX && ex >= self.vlevel * HOLD_LEVEL) { return false }
+        if !(self.voiced && self.held < HOLD_MAX && ex >= self.vlevel * HOLD_LEVEL) { return false }
         self.held += 1;
         true
     }
 
     fn detect(&mut self) {
+        let ex = self.listen();
+        // Nur die Rückfallebene ohne Tonhöhe braucht das
+        if !self.voiced {
+            let full: f32 = (0..WIN_ONSET * DEC).map(|k| self.inp[(self.n.wrapping_sub(k as u64) & MASK) as usize].powi(2)).sum::<f32>() / (WIN_ONSET * DEC) as f32;
+            self.lowfrac = (ex / full.max(1e-12)).min(1.0);
+        }
+    }
+    /// Tonhöhe suchen; liefert die Tiefenenergie der letzten 16 ms
+    fn listen(&mut self) -> f32 {
         let need = WIN + LAG_MAX;
         let at = |k: usize| self.dec[(self.dn + DN - need + k) & (DN - 1)];
         let mut buf = [0f32; WIN + LAG_MAX];
         for (k, b) in buf.iter_mut().enumerate() { *b = at(k); }
         // Tiefenenergie der letzten 16 ms (Grundton und erste Formanten liegen hier)
         let ex: f32 = buf[WIN + LAG_MAX - WIN_ONSET..].iter().map(|v| v * v).sum::<f32>() / WIN_ONSET as f32;
-        if self.mask {
-            let full: f32 = (0..WIN_ONSET * DEC).map(|k| self.inp[(self.n.wrapping_sub(k as u64) & MASK) as usize].powi(2)).sum::<f32>() / (WIN_ONSET * DEC) as f32;
-            self.lowfrac = (ex / full.max(1e-12)).min(1.0);
-        }
         let (mut r, mut best) = Self::corr(&buf, WIN);
-        if best < 0.0 { self.voiced = false; return; }
+        if best < 0.0 { self.voiced = false; return ex; }
         // Hysterese: einmal stimmhaft, bleibt es bei leicht schwächerer Periodizität
         let mut thr = if self.voiced { 0.5 } else { 0.65 };
-        if best < thr && self.mask && !self.voiced {
+        if best < thr && !self.voiced {
             // Wortanfang: im langen Fenster liegt noch Stille. Das kurze Fenster sieht nur die letzten 16 ms
             // und erkennt die Stimme so viel früher; es muss dafür deutlicher periodisch sein.
             (r, best) = Self::corr(&buf, WIN_ONSET);
             thr = 0.75;
         }
-        if best < thr { if !self.hold(ex) { self.voiced = false; } return; }
+        if best < thr { if !self.hold(ex) { self.voiced = false; } return ex; }
         // erster lokaler Gipfel nahe am Maximum, vermeidet Oktavfehler
         let mut pick = 0;
         for lag in LAG_MIN..LAG_MAX {
             if r[lag] >= 0.9 * best && r[lag] >= r[lag - 1] && r[lag] >= r[lag + 1] { pick = lag; break; }
         }
-        if pick == 0 { if !self.hold(ex) { self.voiced = false; } return; }
+        if pick == 0 { if !self.hold(ex) { self.voiced = false; } return ex; }
         let (a, b, c) = (r[pick - 1], r[pick], r[pick + 1]);
         let d = a - 2.0 * b + c;
         let off = if d.abs() > 1e-9 { (0.5 * (a - c) / d).clamp(-0.5, 0.5) } else { 0.0 };
@@ -223,7 +247,7 @@ impl Shifter {
         if self.voiced && self.held == 0 && (p / self.period - 1.0).abs() >= 0.2 {
             // Sprünge wie Oktavfehler erst übernehmen, wenn sie sich bestätigen
             self.jump += 1;
-            if self.jump < 2 { return; }
+            if self.jump < 2 { return ex; }
         }
         self.jump = 0;
         self.vlevel = if self.voiced && self.held == 0 { self.vlevel + (ex - self.vlevel) * 0.3 } else { ex };
@@ -231,14 +255,14 @@ impl Shifter {
         self.held = 0;
         self.voiced = true;
         if self.mask && self.female { self.learn() }
+        ex
     }
 
     #[inline]
-    fn read(&self, pos: f64) -> f32 { Self::at(&self.inp, pos) }
-    #[inline]
     fn at(buf: &[f32], pos: f64) -> f32 {
-        let i = pos.floor();
-        let t = (pos - i) as f32;
+        // Eingangszeiten sind nie negativ: abschneiden ist abrunden
+        let i = pos as i64;
+        let t = (pos - i as f64) as f32;
         let i = i as u64;
         let g = |k: u64| buf[(k & MASK) as usize];
         let (a, b, c, d) = (g(i.wrapping_sub(1)), g(i), g(i + 1), g(i + 2));
@@ -269,15 +293,22 @@ impl Shifter {
         if c + s + h >= self.n as i64 { return guess }
         let ea: f32 = (-h..=h).map(|j| self.lo(pr + j).powi(2)).sum();
         let peak = (-h..=h).map(|j| self.lo(c + j).abs()).fold(1e-9f32, f32::max);
+        // vorige Periode und Suchbereich am Stück (überzählige Verschiebungen am Ende zählen nicht)
+        let (mut a, mut b) = ([0f32; ALIGN], [0f32; ALIGN]);
+        let (w, m) = ((2 * h + 1) as usize, (2 * s + 1) as usize);
+        for (j, v) in a[..w].iter_mut().enumerate() { *v = self.lo(pr - h + j as i64) }
+        for (j, v) in b[..w + m + LANES].iter_mut().enumerate() { *v = self.lo(c - s - h + j as i64) }
         let mut r = [0f32; 81];
         let (mut bi, mut bv) = (0i64, f32::MIN);
-        for k in -s..=s {
-            let (mut cc, mut eb) = (0f32, 0f32);
-            for j in -h..=h { let (a, b) = (self.lo(pr + j), self.lo(c + k + j)); cc += a * b; eb += b * b; }
-            // leichte Neigung zum Gipfel, damit die Marken nicht auf die Flanke wandern
-            let v = cc / (ea * eb + 1e-12).sqrt() + 0.08 * self.lo(c + k) / peak;
-            r[(k + s) as usize] = v;
-            if v > bv { bv = v; bi = k; }
+        for g in (0..m).step_by(LANES) {
+            let (cc, eb) = dots(&a[..w], &b[g..g + w + LANES - 1]);
+            for i in 0..LANES.min(m - g) {
+                let k = (g + i) as i64 - s;
+                // leichte Neigung zum Gipfel, damit die Marken nicht auf die Flanke wandern
+                let v = cc[i] / (ea * eb[i] + 1e-12).sqrt() + 0.08 * self.lo(c + k) / peak;
+                r[g + i] = v;
+                if v > bv { bv = v; bi = k; }
+            }
         }
         let i = (bi + s) as usize;
         let off = if i > 0 && i < (2 * s) as usize {
@@ -294,12 +325,22 @@ impl Shifter {
         ((LATENCY as f64 - 20.0) / (1.0 + 1.0 / q)).min(480.0)
     }
     /// So viel Eingang muss hinter der nächsten Marke schon vorliegen: eine Periode Fensterhälfte plus
-    /// 0,12 Perioden Suchbereich, beim lückenlosen Verstellen mindestens der Vorgriff.
+    /// 0,12 Perioden Suchbereich, mindestens der Vorgriff.
     fn need(&self) -> f64 {
         let p = if self.voiced { self.period as f64 } else { 240.0 };
-        if !self.mask { return p * 1.13 }
-        let base = if self.voiced { p * 1.13 } else { self.mask_half() };
-        base.max(LOOK)
+        // ohne Tonhöhe sind die Körner höchstens 10 ms breit, der Vorgriff ist länger
+        if self.voiced { (p * 1.13).max(LOOK) } else { LOOK }
+    }
+
+    /// Ein Korn ab der Analysemarke in den Ausgang legen (`air`: nur die Höhen). Was schon gespielt ist, entfällt.
+    fn put(&mut self, air: bool, center: f64, half: f64, f: f64, gain: f32) {
+        let src = if air { &self.air } else { &self.inp };
+        let start = ((center - half).ceil() as u64).max(self.n);
+        for o in start..=(center + half).floor() as u64 {
+            let d = o as f64 - center;
+            let w = 0.5 + 0.5 * (std::f64::consts::PI * d / half).cos();
+            self.out[(o & MASK) as usize] += Self::at(src, self.mark + d * f) * w as f32 * gain;
+        }
     }
 
     fn grain(&mut self) {
@@ -323,7 +364,7 @@ impl Shifter {
             // Sehr tiefe Stimmen: das Korn wird schmaler als die Periode, damit es noch in die feste
             // Verzögerung passt. Die Tonhöhe hängt nur am Abstand der Körner und bleibt richtig.
             ((p / f).min(LATENCY as f64 - self.need() - 0.02 * p - 12.0), if extra < 0.0 { (p / ratio).min((FS as f64 / FLOOR_HZ).max(p)) } else { p / ratio }, f)
-        } else if self.mask {
+        } else if self.mask || self.lowfrac > DULL {
             // Rückfallebene ohne Tonhöhe: breite Körner, um den Faktor der Tonhöhe umgerechnet. Alles darin,
             // auch eine nicht erkannte Stimme, klingt um genau so viel tiefer oder höher. Der Abstand der
             // Körner springt zufällig, sonst entstünde ein Schnarren im Kornabstand.
@@ -353,25 +394,11 @@ impl Shifter {
             gain *= if self.odd { 1.0 - self.rasp * (1.0 - (1.0 - RASP) * high) } else { 1.0 };
         }
         let center = self.ts + LATENCY as f64;
-        let start = (center - half).ceil() as u64;
-        let end = (center + half).floor() as u64;
-        for o in start..=end {
-            let d = o as f64 - center;
-            let w = 0.5 + 0.5 * (std::f64::consts::PI * d / half).cos();
-            if o >= self.n {
-                let v = self.read(self.mark + d * f) * w as f32 * gain;
-                self.out[(o & MASK) as usize] += v;
-            }
-        }
+        self.put(false, center, half, f, gain);
         if self.voiced && high > 0.0 {
             let center = center + spacing * 0.5;
             let gain = (spacing / half) as f32 * FILL * high;
-            for o in (center - half).ceil() as u64..=(center + half).floor() as u64 {
-                if o < self.n { continue }
-                let d = o as f64 - center;
-                let w = 0.5 + 0.5 * (std::f64::consts::PI * d / half).cos();
-                self.out[(o & MASK) as usize] += Self::at(&self.air, self.mark + d * f) * w as f32 * gain;
-            }
+            self.put(true, center, half, f, gain);
         }
         self.ts += spacing;
     }
@@ -388,13 +415,13 @@ impl Shifter {
         if self.n % DEC as u64 == 0 {
             self.dec[self.dn & (DN - 1)] = l;
             self.dn = (self.dn + 1) & (DN - 1);
-            // Beim lückenlosen Verstellen wird ohne erkannte Tonhöhe doppelt so oft geprüft: ein Wort ist schneller erkannt
-            if self.n % 256 == 0 || (self.mask && !self.voiced && self.n % 128 == 0) { self.detect(); }
+            // Ohne erkannte Tonhöhe wird doppelt so oft geprüft: ein Wort ist schneller erkannt
+            if self.n % 256 == 0 || (!self.voiced && self.n % 128 == 0) { self.detect(); }
         }
         let o = self.out[i];
         self.out[i] = 0.0;
         self.n += 1;
-        let high = self.high * self.amount();
+        let high = if self.female && self.high > 0.0 { self.high * self.amount() } else { 0.0 };
         let o = if high > 0.0 { o + (self.eq.iter_mut().fold(o, |v, f| f.run(v)) - o) * high } else { o };
         loop {
             if self.ts + self.need() + 4.0 > self.n as f64 { break; }

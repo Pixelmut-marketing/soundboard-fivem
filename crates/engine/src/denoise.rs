@@ -7,6 +7,9 @@
 //!   Mikrofon dabei zu; mitten im Reden wird der Stoß unter die Stimme gedrückt.
 //! - Andere Stimmen: Wer weiter weg spricht, kommt viel leiser am Mikrofon an als die eigene Stimme, deren
 //!   Pegel gelernt wird. Leiser Sprechen und Flüstern bleiben darüber.
+//! - Wortanfänge: Ein Laut, der nach einem Einsatz 15 bis 20 ms stehen bleibt statt abzuklingen, ist kein Schlag.
+//!   Er macht das Mikrofon sofort auf Probe auf, bevor RNNoise sich sicher ist (bei s, f, sch, t und harten
+//!   Einsätzen braucht es dafür 50 bis 300 ms). Bestätigt sich keine Sprache, geht es wieder zu.
 //! - Gleichmäßiges Rauschen öffnet nicht: Stimme hebt sich immer vom Raumrauschen ab.
 //!
 //! Weg vom Mikrofon (Kopf gedreht, in den Raum gesprochen) wird RNNoise unsicher: Es meldet kaum Sprache und
@@ -81,6 +84,19 @@ const PEAK_FALL: f32 = 0.9977;
 /// In einer kurzen Pause (150 bis 350 ms, das Mikrofon ist noch offen) wird ein Stoß auf ein Zehntel davon
 /// gedrückt statt ganz weggenommen: Fängt dort das nächste Wort an, klingt es kurz gedämpft, wird aber nie verschluckt
 const PAUSE_CAP: f32 = 0.1;
+/// Wortanfang: so viele Millisekunden muss ein Zischen stehen bleiben (in 3-ms-Stücken verglichen) ...
+const STEADY: usize = 15;
+/// ... so viel vom lautesten Stück muss das leiseste und das letzte noch haben (-6 dB); Klicks und Tasten sind da längst weg
+const FLAT: f32 = 0.25;
+/// Stimmhaft: die Mitten (700 Hz bis 3,5 kHz) in den zweiten 10 ms gegen die ersten (-3 dB). Ein Tisch klingt dort in wenigen ms ab.
+const LEVEL: f32 = 0.5;
+/// Dumpfe Laute (m, n, u) haben wenig Mitten, müssen dafür fast unverändert stehen bleiben (-1 dB)
+const HUM: f32 = 0.8;
+/// So viel Höhen oder Mitten muss der Laut haben (Anteil an der Energie): Was dumpf nachschwingt, ist der Tisch
+const BRIGHT: f32 = 0.05;
+const MIDS: f32 = 0.03;
+/// So viele Blöcke bleibt auf Probe offen (200 ms), dann muss Sprache erkannt sein
+const TRIAL: u32 = 20;
 /// Höchstens so tief senkt RNNoise ab, solange gesprochen wird (-16 dB): Tiefer entstehen bei leiser, halliger
 /// Stimme Löcher, die als Blubbern und Zwitschern zu hören sind. Raumrauschen bleibt so weit unter der Stimme.
 const FLOOR_MIX: f32 = 0.3;
@@ -115,6 +131,25 @@ pub struct Denoiser {
     pitch: Box<Pitch>, pitched: u32,
     /// Eingang, um RNNoise nie tiefer als FLOOR_MIX absenken zu lassen
     dry: Box<[f32; 1024]>, dn: usize,
+    /// Auf Probe offen: verbleibende Blöcke. Danach erst wieder, wenn es dazwischen ruhig war.
+    trial: u32, spent: bool,
+}
+
+/// Abstand des Endes von `x` (alles ab T) zu sich selbst, um 1..=T Werte verschoben (YIN). Der Prozessor rechnet 8
+/// Verschiebungen nebeneinander, jede für sich in derselben Reihenfolge wie einzeln: auf das letzte Bit gleich.
+fn diffs<const T: usize>(x: &[f32]) -> [f32; T] {
+    const L: usize = 8;
+    let mut d = [0f32; T];
+    for g in (0..T).step_by(L) {
+        let mut s = [0f32; L];
+        // Verschiebungen g + 1 ..= g + L, rückwärts im Speicher
+        for (a, w) in x[T..].iter().zip(x[T - g - L..].windows(L)) {
+            let w: &[f32; L] = w.try_into().unwrap();
+            for i in 0..L { let v = a - w[i]; s[i] += v * v; }
+        }
+        for i in 0..L { d[g + i] = s[L - 1 - i] }
+    }
+    d
 }
 
 /// Stimmton im Tiefen (80 Hz bis 1 kHz). Auch weit weg vom Mikrofon und mit viel Raum bleibt eine Stimme dort
@@ -131,13 +166,15 @@ impl Pitch {
     /// Sind die letzten 20 ms stimmhaft (wie YIN, dazu Obertöne)?
     fn voiced(&self) -> bool {
         if self.n < PW + PT { return false }
-        let x = |i: usize| self.buf[(self.n - PW - PT + i) % PBUF];
+        let mut b = [0f32; PW + PT];
+        for (i, v) in b.iter_mut().enumerate() { *v = self.buf[(self.n - PW - PT + i) % PBUF] }
+        let x = |i: usize| b[i];
+        let d = diffs::<PT>(&b);
         let mut sum = 0.0;
         let mut nd = [1f32; PT + 1];
         for t in 1..=PT {
-            let d: f32 = (0..PW).map(|i| { let a = x(PT + i) - x(PT + i - t); a * a }).sum();
-            sum += d;
-            nd[t] = d * t as f32 / sum.max(1e-9);
+            sum += d[t - 1];
+            nd[t] = d[t - 1] * t as f32 / sum.max(1e-9);
         }
         let Some(mut at) = (PMIN..=PT).find(|&t| nd[t] < PITCHED) else { return false };
         while at < PT && nd[at + 1] < nd[at] { at += 1 }
@@ -157,6 +194,10 @@ struct Impact {
     /// Stimmton-Prüfung: Eingang auf 700 Hz bis 3,5 kHz begrenzt und auf 8 kHz heruntergetaktet
     vhp: Biquad, vlp1: Biquad, vlp2: Biquad, dec: u32, vbuf: [f32; VBUF], vn: usize, voiced: u32,
     e: [f32; RING], pass: [f32; RING],
+    /// Dasselbe nur in den Mitten und nur in den Höhen
+    mid: [f32; RING], hi: [f32; RING], am: f32, ah: f32, lv: f32,
+    /// Wann zuletzt etwas schlagartig dazukam, insgesamt oder nur in den Mitten oder Höhen
+    hit: usize,
     /// Sperre aktiv, Millisekunden seit dem letzten Stoß, leisester Stand danach (ab 20 ms) und Stand bei 20 ms
     on: bool, since: u32, vmin: f32, vref: f32,
     /// Pegel vor dem ersten Stoß: Stimme muss deutlich darüber liegen
@@ -178,19 +219,53 @@ struct Impact {
 
 impl Impact {
     fn new() -> Self {
-        Self { acc: 0.0, k: 0, n: 0, vhp: Biquad::highpass(FS, 700.0), vlp1: Biquad::lowpass(FS, 3500.0), vlp2: Biquad::lowpass(FS, 3500.0), dec: 0, vbuf: [0.0; VBUF], vn: 0, voiced: 0, e: [0.0; RING], pass: [1.0; RING], on: false, since: 0, vmin: 0.0, vref: 0.0, base: 0.0, wref: 0.0, wait: 0, t1: 0, t2: 0,
+        Self { acc: 0.0, k: 0, n: 0, vhp: Biquad::highpass(FS, 700.0), vlp1: Biquad::lowpass(FS, 3500.0), vlp2: Biquad::lowpass(FS, 3500.0), dec: 0, vbuf: [0.0; VBUF], vn: 0, voiced: 0, e: [0.0; RING], pass: [1.0; RING], mid: [0.0; RING], hi: [0.0; RING], am: 0.0, ah: 0.0, lv: 0.0, hit: 0, on: false, since: 0, vmin: 0.0, vref: 0.0, base: 0.0, wref: 0.0, wait: 0, t1: 0, t2: 0,
                cap: 0.0, voice: 0.0, quiet: u32::MAX / 2, peak: 0.0, g: 1.0 }
     }
     fn at(&self, back: usize) -> f32 { self.e[(self.n + RING - 1 - back) % RING] }
     fn mean(&self, from: usize, to: usize) -> f32 { (from..=to).map(|b| self.at(b)).sum::<f32>() / (to - from + 1) as f32 }
     fn max(&self, from: usize, to: usize) -> f32 { (from..=to).map(|b| self.at(b)).fold(0.0, f32::max) }
 
+    /// Setzt hier gerade ein Laut ein, der stehen bleibt? `min`: so laut muss er sein (Energie je Sample).
+    fn starts(&self, min: f32) -> bool {
+        let age = self.n - self.hit;
+        if self.n < 32 || age < STEADY { return false }
+        let sum = |b: &[f32; RING], from: usize, len: usize| (from..from + len).map(|k| b[(self.n - 1 - k) % RING]).sum::<f32>() / len as f32;
+        // Zischen: in den Höhen gleichmäßig
+        let e = self.mean(0, STEADY - 1);
+        if e > min {
+            let g: [f32; STEADY / 3] = std::array::from_fn(|i| sum(&self.hi, i * 3, 3));
+            let top = g.iter().cloned().fold(0.0, f32::max);
+            if top > BRIGHT * e && g.iter().all(|v| *v > FLAT * top) { return true }
+        }
+        // Stimme: in den Mitten nach 20 ms noch fast so laut wie am Anfang
+        let e = self.mean(0, 9);
+        if age >= 20 && e > min {
+            let (a, b) = (sum(&self.mid, 10, 10), sum(&self.mid, 0, 10));
+            return b > LEVEL * a && b > MIDS * e || b > HUM * a && b > 0.2 * MIDS * e;
+        }
+        false
+    }
+    /// Sperre aufheben; was noch nicht gespielt ist, wird wieder hörbar
+    fn release(&mut self) {
+        self.on = false; self.wait = 0;
+        for b in 0..=PRE { self.pass[(self.n - 1 - b) % RING] = 1.0 }
+    }
+
     /// Eine Millisekunde ist komplett
     fn sub(&mut self, floor: f32) {
         let e = self.acc / SUB as f32;
         self.acc = 0.0;
         self.e[self.n % RING] = e;
+        self.mid[self.n % RING] = self.am / SUB as f32;
+        self.hi[self.n % RING] = self.ah / SUB as f32;
+        (self.am, self.ah) = (0.0, 0.0);
         self.n += 1;
+        // Schlag in ein Nachklingen hinein: lauter als alles in den 12 ms davor (eine Grundtonperiode ist kürzer)
+        if self.n > 13 && [&self.e, &self.mid, &self.hi].iter().any(|b| {
+            let v = |k: usize| b[(self.n - 1 - k) % RING];
+            v(0) > REJUMP * (1..=12).map(v).fold(0.0, f32::max)
+        }) { self.hit = self.n }
         if self.n < 16 { self.pass[(self.n - 1) % RING] = 1.0; return }
         // Bezug ist das Lauteste der 12 ms davor: Stimme hat in jeder Grundtonperiode eine Spitze, die darf nicht zählen
         let bg = self.max(3, 14).max(floor.max(SOFT_MIN / 16.0));
@@ -255,6 +330,9 @@ impl Impact {
     #[inline]
     fn feed(&mut self, v: f32) {
         let y = self.vlp2.run(self.vlp1.run(self.vhp.run(v)));
+        self.am += y * y;
+        self.ah += (v - self.lv) * (v - self.lv);
+        self.lv = v;
         self.dec += 1;
         if self.dec == 6 { self.dec = 0; self.vbuf[self.vn % VBUF] = y; self.vn += 1; }
     }
@@ -265,14 +343,15 @@ impl Impact {
         const W: usize = 80;
         const T: usize = 120;
         if self.vn < W + T { return false }
-        let x = |i: usize| self.vbuf[(self.vn - W - T + i) % VBUF];
-        let mut d = [0f32; T + 1];
-        for (t, dt) in d.iter_mut().enumerate().skip(1) { *dt = (0..W).map(|i| { let a = x(T + i) - x(T + i - t); a * a }).sum(); }
+        let mut b = [0f32; W + T];
+        for (i, v) in b.iter_mut().enumerate() { *v = self.vbuf[(self.vn - W - T + i) % VBUF] }
+        let x = |i: usize| b[i];
+        let d = diffs::<T>(&b);
         // wie YIN: die erste Periode, bei der die normierte Differenz unter die Schwelle fällt, dort das Minimum.
         // Liegt sie unter 2,5 ms, ist es ein hoher Ton (etwa ein klingendes Glas oder Blech), keine Stimme.
         let mut sum = 0.0;
         let mut n = [0f32; T + 1];
-        for t in 1..=T { sum += d[t]; n[t] = d[t] * t as f32 / sum.max(1e-9); }
+        for t in 1..=T { sum += d[t - 1]; n[t] = d[t - 1] * t as f32 / sum.max(1e-9); }
         let Some(mut at) = (2..=T).find(|&t| n[t] < VOICED) else { return false };
         while at < T && n[at + 1] < n[at] { at += 1 }
         // Oktavfehler: war schon die halbe Periode fast so gut, ist das die eigentliche
@@ -307,7 +386,7 @@ impl Denoiser {
     pub fn new() -> Self {
         Self { st: DenoiseState::new(), inb: Box::new([0.0; FRAME]), out: Box::new([0.0; FRAME]), pos: 0,
                last: 0.0, hold: 0, open: false, gain: 0.0, warm: false, vad: 0.0, floor: -1.0, soft: 0, imp: Box::new(Impact::new()), own: 0.0, learned: 0,
-               pitch: Box::new(Pitch::new()), pitched: 0, dry: Box::new([0.0; 1024]), dn: 0 }
+               pitch: Box::new(Pitch::new()), pitched: 0, dry: Box::new([0.0; 1024]), dn: 0, trial: 0, spent: false }
     }
     pub fn is_open(&self) -> bool { self.open }
     /// Für Prüfstände: Stoßsperre aktiv, wie viel sie gerade durchlässt, gelernter Pegel der eigenen Stimme
@@ -355,8 +434,19 @@ impl Denoiser {
             self.learned = self.learned.saturating_add(1);
         } else if known { self.own *= 0.9999 }
         if voice { self.open = true; self.hold = HOLD; self.imp.quiet = 0; self.imp.voice += (e_in - self.imp.voice) * 0.1 }
-        else { self.imp.quiet = self.imp.quiet.saturating_add(1); if self.hold > 0 { self.hold -= 1 } else { self.open = false } }
+        else {
+            self.imp.quiet = self.imp.quiet.saturating_add(1);
+            if self.hold > 0 { self.hold -= 1 } else if self.trial > 0 { self.trial -= 1; self.spent = true } else { self.open = false }
+        }
+        if voice { self.trial = 0; self.spent = false }
+        else if e_in < 4.0 * self.floor { self.spent = false }
         self.last = p;
+    }
+
+    /// Wortanfang (je Millisekunde, solange zu ist): auf Probe öffnen, bevor er am Ausgang ankommt
+    fn onset(&mut self, floor: f32) {
+        let near = if self.learned >= LEARN { self.own * NEAR } else { 0.0 };
+        if self.imp.starts(near.max(ABOVE * floor.max(SOFT_MIN))) { self.imp.release(); self.open = true; self.trial = TRIAL; }
     }
 
     /// Ein Sample rein, entrauschtes Sample raus, ohne Sprache stumm. 20 ms Laufzeit.
@@ -373,7 +463,7 @@ impl Denoiser {
         self.imp.feed(v);
         self.pitch.feed(v);
         self.imp.k += 1;
-        if self.imp.k == SUB { self.imp.k = 0; let f = self.floor.max(0.0); self.imp.sub(f); }
+        if self.imp.k == SUB { self.imp.k = 0; let f = self.floor.max(0.0); self.imp.sub(f); if !self.open && !self.spent { self.onset(f) } }
         self.pos += 1;
         if self.pos == FRAME { self.pos = 0; self.frame(); }
         // weich auf (3 ms), weich zu (80 ms)

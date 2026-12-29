@@ -105,6 +105,42 @@ fn clicks(len: usize, r: &mut Rng) -> Vec<f32> {
     }
     x
 }
+/// Schnaufen ins Mikrofon: Rauschen, das 400 ms an- und abschwillt
+fn breathing(len: usize, r: &mut Rng) -> Vec<f32> {
+    let mut x = vec![0f32; len];
+    let (mut hp, mut lp) = (Biquad::highpass(FS, 500.0), Biquad::lowpass(FS, 3500.0));
+    let mut t = 8000;
+    while t + 48_000 < len {
+        let a = 0.02 + 0.02 * r.u();
+        for i in 0..19_200 { x[t + i] += a * (std::f32::consts::PI * i as f32 / 19_200.0).sin().powi(2) * lp.run(hp.run(r.f())); }
+        t += (FS * (1.5 + 1.5 * r.u())) as usize;
+    }
+    x
+}
+/// Rascheln (Ärmel, Papier): viele winzige helle Knackser in unregelmäßigen Schüben
+fn rustling(len: usize, r: &mut Rng) -> Vec<f32> {
+    let mut x = vec![0f32; len];
+    let mut hp = Biquad::highpass(FS, 2000.0);
+    let mut t = 6000;
+    while t + 48_000 < len {
+        let end = t + (FS * (0.2 + 0.4 * r.u())) as usize;
+        let mut c = t;
+        while c < end { let a = 0.06 * r.u() * r.u(); for i in 0..96 { x[c + i] += a * hp.run(r.f()) * (-(i as f32) / 25.0).exp(); } c += (FS * 0.012 * r.u()) as usize + 20; }
+        t = end + (FS * (0.8 + r.u())) as usize;
+    }
+    x
+}
+/// Stuhl quietscht: ein gleitender Ton mit Obertönen, 250 ms
+fn squeaking(len: usize, r: &mut Rng) -> Vec<f32> {
+    let mut x = vec![0f32; len];
+    let mut t = 9000;
+    while t + 48_000 < len {
+        let (f, a, mut ph) = (700.0 + 900.0 * r.u(), 0.02 + 0.02 * r.u(), 0f32);
+        for i in 0..12_000 { let k = i as f32 / 12_000.0; ph += 6.283 * f * (1.0 + 0.3 * k) / FS; x[t + i] += a * (std::f32::consts::PI * k).sin() * (ph.sin() + 0.5 * (2.0 * ph).sin() + 0.3 * (3.0 * ph).sin()); }
+        t += (FS * (1.5 + 1.5 * r.u())) as usize;
+    }
+    x
+}
 /// Jemand redet im Raum: dumpfer und mit Raumhall, weit vom Mikrofon
 fn background(src: &[f32], len: usize) -> Vec<f32> {
     let mut lp = Biquad::lowpass(FS, 3500.0);
@@ -140,6 +176,9 @@ fn main() {
         ("Etwas fällt herunter", falling(len, &mut r)),
         ("Tastatur", typing(len, &mut r)),
         ("Mausklicks", clicks(len, &mut r)),
+        ("Schnaufen", breathing(len, &mut r)),
+        ("Rascheln", rustling(len, &mut r)),
+        ("Stuhl quietscht", squeaking(len, &mut r)),
         ("Reden im Hintergrund", scale(&background(&other, len), -52.0)),
     ];
     if let Ok(w) = std::env::var("EINZEL") {

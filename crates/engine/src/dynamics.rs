@@ -39,7 +39,9 @@ impl Compressor {
         let k = if l > self.env { self.att } else { self.rel };
         self.env += (l - self.env) * k;
         let over = (self.env - self.thr).max(0.0);
-        x * db_to_lin(self.makeup - over * (1.0 - 1.0 / self.ratio))
+        let db = self.makeup - over * (1.0 - 1.0 / self.ratio);
+        // unter der Schwelle (Pausen, leise Stellen) gibt es nichts zu rechnen
+        if db == 0.0 { x } else { x * db_to_lin(db) }
     }
 }
 
@@ -47,11 +49,11 @@ impl Compressor {
 /// Friert bei Stille ein, damit Rauschen nicht hochgezogen wird.
 /// Wird es plötzlich viel lauter (wieder nah am Mikrofon, lauter gesprochen), nimmt sie sofort zurück, statt erst
 /// nach einer Sekunde: sonst müsste der Begrenzer am Ende die Stimme platt drücken, und das klingt übersteuert.
-pub struct Leveler { k: KWeight, pow: f32, fast: f32, gain_db: f32, lin: f32, n: u32, pub target: f32, pub enabled: bool }
+pub struct Leveler { k: KWeight, pow: f32, fast: f32, gain_db: f32, goal: f32, lin: f32, n: u32, pub target: f32, pub enabled: bool }
 /// So weit darf es kurz (30 ms) über dem Ziel liegen, bevor sofort zurückgenommen wird (Vokale liegen darunter)
 const FAST_OVER: f32 = 9.0;
 impl Leveler {
-    pub fn new(target: f32) -> Self { Self { k: KWeight::new(), pow: 1e-6, fast: 1e-6, gain_db: 0.0, lin: 1.0, n: 0, target, enabled: true } }
+    pub fn new(target: f32) -> Self { Self { k: KWeight::new(), pow: 1e-6, fast: 1e-6, gain_db: 0.0, goal: 1.0, lin: 1.0, n: 0, target, enabled: true } }
     pub fn gain_db(&self) -> f32 { self.gain_db }
     #[inline]
     pub fn run(&mut self, x: f32, active: bool) -> f32 {
@@ -73,17 +75,16 @@ impl Leveler {
                 let want = (self.target - l).clamp(-12.0, 18.0);
                 let step = if want < self.gain_db { 0.15 } else { 0.05 };
                 self.gain_db += (want - self.gain_db).clamp(-step, step);
+                self.goal = db_to_lin(self.gain_db);
             }
         }
         // Verstärkung weich nachführen, sonst knackt es an den Stufen.
         // zurück schneller (5 ms) als hoch (20 ms)
-        let g = db_to_lin_cached(self.gain_db);
+        let g = self.goal;
         self.lin += (g - self.lin) * if g < self.lin { 0.004 } else { 0.001 };
         x * self.lin
     }
 }
-#[inline]
-fn db_to_lin_cached(db: f32) -> f32 { (db * 0.115_129_25).exp() }
 
 /// Vorausschau des Begrenzers in Samples (2 ms).
 pub const LOOKAHEAD: usize = 96;

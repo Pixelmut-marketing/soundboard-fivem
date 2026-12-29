@@ -1196,3 +1196,68 @@ fn musik_nur_fuer_mich() {
         assert!((20.0 * (h0 / h1).log10() - 12.0).abs() < 1.0, "im Kopfhörer 12 dB leiser");
     }
 }
+
+/// Wortanfänge nach einer Pause sind vollständig da: hart einsetzende Vokale, Zischlaute (s, sch) und gehauchte
+/// Anfänge (t). Früher hielt die Stoßsperre harte Anfänge für einen Schlag, und Zischlaute warteten auf RNNoise.
+#[test]
+fn wortanfaenge_werden_nicht_verschluckt() {
+    use engine::denoise::{Denoiser, LATENCY};
+    let mut seed = 4711u32;
+    let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed as i32 as f32 / 2.147e9 };
+    let hiss = |hz: f32, secs: f32, rise: f32, amp: f32, rnd: &mut dyn FnMut() -> f32| -> Vec<f32> {
+        let mut hp = biquad::Biquad::highpass(FS, hz);
+        (0..(secs * FS) as usize).map(|i| amp * (i as f32 / (rise * FS)).min(1.0) * hp.run(rnd())).collect()
+    };
+    let loud = 0.08 / rms(&vowel(120.0, 0.3));
+    let v = |secs: f32| -> Vec<f32> { vowel(120.0, secs).iter().map(|x| x * loud).collect() };
+    let mut x: Vec<f32> = talk(120.0, 4.0);
+    let s = 0.08 / rms(&x);
+    x.iter_mut().for_each(|v| *v *= s);
+    let mut at = vec![];
+    for (name, start) in [("s", hiss(4000.0, 0.14, 0.02, 0.06, &mut rnd)), ("sch", hiss(1800.0, 0.12, 0.01, 0.05, &mut rnd)), ("t", hiss(2500.0, 0.06, 0.0005, 0.06, &mut rnd)), ("Vokal", v(0.1))] {
+        for _ in 0..5 {
+            x.extend(vec![0.0; 57_600]);
+            at.push((name, x.len(), start.len()));
+            x.extend(&start);
+            x.extend(v(0.25));
+        }
+    }
+    x.extend(vec![0.0; LATENCY]);
+    let mut d = Denoiser::new();
+    let y: Vec<f32> = x.iter().map(|v| d.run(v + rnd() * 0.0009)).collect();
+    for (name, a, n) in at {
+        let kept = db(energy(&y[a + LATENCY - 1..a + LATENCY - 1 + n]), energy(&x[a..a + n]));
+        println!("Wortanfang {name}: {kept:+.1} dB");
+        // Reines Rauschen senkt RNNoise bis auf seine Grenze ab (-10,5 dB), ganz fehlen darf es nie
+        assert!(kept > if name == "Vokal" { -3.0 } else { -12.0 }, "Wortanfang {name} verschluckt: {kept:.1} dB");
+    }
+}
+
+/// Auch Heller, Dunkler und eigene Stimmen setzen sofort ein: Der Anfang einer Silbe hat schon die verstellte Tonhöhe.
+#[test]
+fn heller_und_dunkler_verstellen_ab_dem_ersten_laut() {
+    for (name, full) in [("Heller", VoiceParams::BRIGHT), ("Dunkler", VoiceParams::DARK)] {
+        let p = VoiceParams { pitch: full.pitch, formant: full.formant, ..VoiceParams::CLEAN };
+        let lat = p.latency();
+        for real in [110.0f32, 150.0, 210.0] {
+            let mut x = vec![0f32; 9_600];
+            for _ in 0..10 { x.extend(vowel(real, 0.2)); x.extend(vec![0.0; 9_600]); }
+            let mut c = VoiceChain::new();
+            c.restart(p);
+            let y: Vec<f32> = x.iter().chain(std::iter::repeat(&0.0).take(lat)).map(|v| c.run(*v, true)).collect();
+            let mut worst = 0f32;
+            for k in 0..10 {
+                let s = 9_600 + k * 19_200;
+                // erste 25 ms: steckt die echte Stimme noch darin (gleiche Wellenform, höchstens 1 ms versetzt)?
+                let a = &x[s..s + 1_200];
+                let same = (0..=96).map(|o| {
+                    let b = &y[s + lat + o - 48..s + lat + o - 48 + 1_200];
+                    a.iter().zip(b).map(|(p, q)| p * q).sum::<f32>() / (energy(a) * energy(b)).sqrt().max(1e-9)
+                }).fold(0f32, f32::max);
+                worst = worst.max(same);
+            }
+            println!("{name}, {real} Hz: Übereinstimmung mit der echten Stimme am Anfang höchstens {worst:.2}");
+            assert!(worst < 0.6, "{name}: Anfang noch in der echten Stimme ({worst:.2})");
+        }
+    }
+}
